@@ -1,0 +1,17 @@
+node_modules
+dist
+.env
+.env.*
+*.log
+.git
+.gitignore
+*service-account*.json
+*credentials*.json
+client_secret*.json
+application_default_credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+plan.md
+README.md
