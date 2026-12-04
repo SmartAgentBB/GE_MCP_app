@@ -31,6 +31,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_RESOURCE_URI = "ui://boxoffice/dashboard";
 const TABLE_ID_PATTERN = /^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$/;
 
+const READ_ONLY_TOOL_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
 const bigquery = new BigQuery();
 
 /**
@@ -127,7 +134,22 @@ const CLAUSE_KEYWORDS = new Set([
   "on",
   "using",
   "as",
+  "tablesample",
+  "pivot",
+  "unpivot",
+  "for",
 ]);
+
+function findClosingParen(sql: string, openIdx: number): number {
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < sql.length && depth > 0) {
+    if (sql[i] === "(") depth++;
+    else if (sql[i] === ")") depth--;
+    i++;
+  }
+  return depth === 0 ? i : -1;
+}
 
 function maskFromInsideFunctions(sql: string): string {
   const fnRegex = /\b(?:EXTRACT|TRIM|SUBSTRING)\s*\(/gi;
@@ -139,19 +161,82 @@ function maskFromInsideFunctions(sql: string): string {
     if (fnMatch.index < cursor) continue;
     result += sql.slice(cursor, fnMatch.index);
     const openIdx = fnMatch.index + fnMatch[0].length - 1;
-    let depth = 1;
-    let i = openIdx + 1;
-    while (i < sql.length && depth > 0) {
-      if (sql[i] === "(") depth++;
-      else if (sql[i] === ")") depth--;
-      i++;
-    }
+    const endIdx = findClosingParen(sql, openIdx);
     result += "__FN__()";
-    cursor = i;
+    cursor = endIdx === -1 ? sql.length : endIdx;
   }
 
   result += sql.slice(cursor);
   return result;
+}
+
+function skipWhitespace(sql: string, pos: number): number {
+  while (pos < sql.length && /\s/.test(sql[pos])) {
+    pos++;
+  }
+  return pos;
+}
+
+function assertNoCommaJoinAfterRelation(afterRelation: string): void {
+  let rest = afterRelation.trimStart();
+  if (/^AS\s+(?:`[^`]+`|[a-zA-Z_][a-zA-Z0-9_]*)/i.test(rest)) {
+    rest = rest.replace(/^AS\s+(?:`[^`]+`|[a-zA-Z_][a-zA-Z0-9_]*)/i, "").trimStart();
+  } else {
+    const aliasMatch = rest.match(/^(`[^`]+`|[a-zA-Z_][a-zA-Z0-9_]*)/);
+    if (aliasMatch && !CLAUSE_KEYWORDS.has(aliasMatch[1].replace(/`/g, "").toLowerCase())) {
+      rest = rest.slice(aliasMatch[1].length).trimStart();
+    }
+  }
+  if (rest.startsWith(",")) {
+    throw new Error("보안을 위해 FROM 절의 콤마(,) 조인은 허용되지 않습니다.");
+  }
+}
+
+/**
+ * Extracts all CTE names declared in `WITH c1 AS (...), c2 AS (...)` chains,
+ * walking balanced parentheses so chained and nested CTEs are reliably whitelisted.
+ */
+function extractCteNames(sql: string): Set<string> {
+  const cteNames = new Set<string>();
+  const withRegex = /\bWITH\b/gi;
+  let withMatch: RegExpExecArray | null;
+
+  while ((withMatch = withRegex.exec(sql)) !== null) {
+    let pos = skipWhitespace(sql, withMatch.index + withMatch[0].length);
+    if (/^RECURSIVE\b/i.test(sql.slice(pos))) {
+      pos = skipWhitespace(sql, pos + "RECURSIVE".length);
+    }
+
+    while (pos < sql.length) {
+      const nameMatch = sql.slice(pos).match(/^(`[^`]+`|[a-zA-Z_][a-zA-Z0-9_]*)/);
+      if (!nameMatch) break;
+
+      const rawName = nameMatch[1];
+      if (rawName.includes(".")) break;
+
+      pos = skipWhitespace(sql, pos + rawName.length);
+      const asParenMatch = sql.slice(pos).match(/^AS\s*\(/i);
+      if (!asParenMatch) break;
+
+      const normalizedName = rawName.replace(/`/g, "").toLowerCase();
+      cteNames.add(normalizedName);
+
+      const openParenIdx = pos + asParenMatch[0].length - 1;
+      const closeParenIdx = findClosingParen(sql, openParenIdx);
+      if (closeParenIdx === -1) {
+        throw new Error("CTE 괄호 구문이 올바르게 닫히지 않았습니다.");
+      }
+
+      pos = skipWhitespace(sql, closeParenIdx);
+      if (sql[pos] === ",") {
+        pos = skipWhitespace(sql, pos + 1);
+        continue;
+      }
+      break;
+    }
+  }
+
+  return cteNames;
 }
 
 /**
@@ -197,20 +282,25 @@ function validateAndPrepareCustomSql(rawSql: string, tableId: string): string {
     withoutStrings.replace(/`?\{\{TABLE\}\}`?/g, "__BOXOFFICE_TABLE__")
   );
 
-  // Collect CTE names declared via WITH <cte> AS ( ... )
-  const allowedRelations = new Set<string>(["__boxoffice_table__"]);
-  const cteRegex = /\b(?:WITH|,)\s*(`?[a-zA-Z_][a-zA-Z0-9_]*`?)\s+AS\s*\(/gi;
-  let cteMatch: RegExpExecArray | null;
-  while ((cteMatch = cteRegex.exec(tableCheckSql)) !== null) {
-    allowedRelations.add(cteMatch[1].replace(/`/g, "").toLowerCase());
-  }
+  // Collect all CTE names (including chained WITH c1 AS (...), c2 AS (...) declarations).
+  const allowedRelations = extractCteNames(tableCheckSql);
+  allowedRelations.add("__boxoffice_table__");
 
   // Inspect every FROM / JOIN target to block any external or other table references.
   const fromJoinRegex = /\b(?:FROM|JOIN)\s+/gi;
   let match: RegExpExecArray | null;
   while ((match = fromJoinRegex.exec(tableCheckSql)) !== null) {
-    const rest = tableCheckSql.slice(match.index + match[0].length);
-    if (rest.startsWith("(") || /^UNNEST\s*\(/i.test(rest)) {
+    const restOffset = match.index + match[0].length;
+    const rest = tableCheckSql.slice(restOffset);
+    if (rest.startsWith("(")) {
+      const closeIdx = findClosingParen(tableCheckSql, restOffset);
+      if (closeIdx === -1) {
+        throw new Error("서브쿼리 괄호 구문이 올바르게 닫히지 않았습니다.");
+      }
+      assertNoCommaJoinAfterRelation(tableCheckSql.slice(closeIdx));
+      continue;
+    }
+    if (/^UNNEST\s*\(/i.test(rest)) {
       continue;
     }
 
@@ -233,19 +323,7 @@ function validateAndPrepareCustomSql(rawSql: string, tableId: string): string {
       );
     }
 
-    // Disallow implicit comma-joins (e.g., FROM {{TABLE}} a, other_table)
-    let afterTarget = rest.slice(rawTarget.length).trimStart();
-    if (/^AS\s+[a-zA-Z_][a-zA-Z0-9_]*/i.test(afterTarget)) {
-      afterTarget = afterTarget.replace(/^AS\s+[a-zA-Z_][a-zA-Z0-9_]*/i, "").trimStart();
-    } else {
-      const aliasMatch = afterTarget.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
-      if (aliasMatch && !CLAUSE_KEYWORDS.has(aliasMatch[1].toLowerCase())) {
-        afterTarget = afterTarget.slice(aliasMatch[1].length).trimStart();
-      }
-    }
-    if (afterTarget.startsWith(",")) {
-      throw new Error("보안을 위해 FROM 절의 콤마(,) 조인은 허용되지 않습니다.");
-    }
+    assertNoCommaJoinAfterRelation(rest.slice(rawTarget.length));
   }
 
   return withoutComments.replace(/`?\{\{TABLE\}\}`?/g, `\`${tableId}\``);
@@ -315,6 +393,7 @@ function createMcpServer(): McpServer {
           .default("audience")
           .describe("기본 표시 지표 (audience: 관객수, sales: 매출액, movie_count: 상영 영화 수)"),
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
       _meta: {
         ui: { resourceUri: UI_RESOURCE_URI },
         "com.google.antigravity/ui": {
@@ -404,6 +483,7 @@ function createMcpServer(): McpServer {
           .default("audience")
           .describe("정렬 기준 (audience: 관객수, sales: 매출액)"),
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
       _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
     },
     async ({ year, metric }) => {
@@ -482,6 +562,7 @@ function createMcpServer(): McpServer {
           .default("release_week")
           .describe("정렬 기준 (release_week: 개봉 0~12주차, calendar: 달력 월요일 시작 주간)"),
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
       _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
     },
     async ({ movies, alignMode }) => {
@@ -568,6 +649,7 @@ function createMcpServer(): McpServer {
           .default("distributor")
           .describe("집계 기준 (distributor: 배급사, genre: 장르)"),
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
       _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
     },
     async ({ year, groupBy }) => {
@@ -669,7 +751,7 @@ function createMcpServer(): McpServer {
       title: "맞춤 박스오피스 자유 분석 및 시각화",
       description: [
         "정형 메뉴에 없는 다양한 질문(상영 영화 수 추이, 관람등급별 비교, 요일별 패턴, 감독/배우별 흥행, 스크린수 효율 등)을 읽기 전용 BigQuery SQL로 집계하고 즉시 차트로 렌더링합니다.",
-        "규칙: (1) SELECT 또는 WITH로 시작하는 단일 쿼리만 작성하세요. (2) FROM 절에는 반드시 `{{TABLE}}` 플레이스홀더를 사용하세요. (3) 한글 컬럼명은 반드시 백틱(`)으로 감싸세요. (4) 집계 결과를 최대 200행 이하로 LIMIT하세요.",
+        "규칙: (1) SELECT 또는 WITH로 시작하는 단일 쿼리만 작성하세요. (2) FROM 절에는 반드시 `{{TABLE}}` 플레이스홀더를 사용하세요. (3) 한글 컬럼명은 반드시 백틱(`)으로 감싸세요. (4) 집계 결과를 최대 200행 이하로 LIMIT하세요. (5) GROUP BY 집계 후 윈도우 함수(ROW_NUMBER, RANK, SUM OVER 등)로 순위·비율을 구할 때는 반드시 다중 CTE(`WITH step1 AS (... GROUP BY ...), step2 AS (... ROW_NUMBER() OVER (...) FROM step1) SELECT ... FROM step2`)로 단계를 분리하고, GROUP BY하지 않은 원본 컬럼(`날짜` 등)을 윈도우 함수에서 직접 참조하지 마세요.",
         "사용 가능 컬럼(24개): `날짜`(DATE), `순위`(INT), `영화명`(STRING), `개봉일`(DATE), `매출액`(INT), `매출액점유율`(FLOAT), `매출액증감_전일대비`(INT), `매출액증감율_전일대비`(FLOAT), `누적매출액`(FLOAT), `관객수`(INT), `관객수증감_전일대비`(INT), `관객수증감율_전일대비`(FLOAT), `누적관객수`(INT), `스크린수`(INT), `상영횟수`(INT), `대표국적`(STRING), `국적`(STRING), `제작사`(STRING), `배급사`(STRING), `등급`(STRING), `장르`(STRING), `감독`(STRING), `배우`(STRING).",
       ].join(" "),
       inputSchema: {
@@ -703,6 +785,7 @@ function createMcpServer(): McpServer {
           .max(6)
           .describe("시각화할 수치 시리즈 목록 (1~6개)"),
       },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
       _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
     },
     async ({ title, description, sql, chartType, xKey, series }) => {
