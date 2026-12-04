@@ -101,12 +101,63 @@ function formatNumberKo(num: number): string {
   return Math.round(num).toLocaleString("ko-KR");
 }
 
+const MAX_BYTES_BILLED = "1000000000";
+
 const FORBIDDEN_SQL_KEYWORDS =
-  /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|MERGE|GRANT|REVOKE|CALL|EXECUTE|EXPORT|LOAD|INTO|INFORMATION_SCHEMA)\b/i;
+  /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|MERGE|GRANT|REVOKE|CALL|EXECUTE|EXPORT|LOAD|INTO|INFORMATION_SCHEMA|EXTERNAL_QUERY|SYSTEM_TIME|TABLE_QUERY)\b/i;
+
+const CLAUSE_KEYWORDS = new Set([
+  "where",
+  "group",
+  "order",
+  "limit",
+  "offset",
+  "having",
+  "qualify",
+  "window",
+  "union",
+  "intersect",
+  "except",
+  "join",
+  "inner",
+  "left",
+  "right",
+  "full",
+  "cross",
+  "on",
+  "using",
+  "as",
+]);
+
+function maskFromInsideFunctions(sql: string): string {
+  const fnRegex = /\b(?:EXTRACT|TRIM|SUBSTRING)\s*\(/gi;
+  let result = "";
+  let cursor = 0;
+  let fnMatch: RegExpExecArray | null;
+
+  while ((fnMatch = fnRegex.exec(sql)) !== null) {
+    if (fnMatch.index < cursor) continue;
+    result += sql.slice(cursor, fnMatch.index);
+    const openIdx = fnMatch.index + fnMatch[0].length - 1;
+    let depth = 1;
+    let i = openIdx + 1;
+    while (i < sql.length && depth > 0) {
+      if (sql[i] === "(") depth++;
+      else if (sql[i] === ")") depth--;
+      i++;
+    }
+    result += "__FN__()";
+    cursor = i;
+  }
+
+  result += sql.slice(cursor);
+  return result;
+}
 
 /**
  * Validates that a custom BigQuery SQL query is read-only (SELECT/WITH), single-statement,
- * and references the {{TABLE}} placeholder before substituting the validated table ID.
+ * and references ONLY the {{TABLE}} placeholder (plus CTE aliases declared inside the query)
+ * before substituting the validated table ID.
  */
 function validateAndPrepareCustomSql(rawSql: string, tableId: string): string {
   const withoutComments = rawSql
@@ -120,8 +171,11 @@ function validateAndPrepareCustomSql(rawSql: string, tableId: string): string {
     throw new Error("SQL 쿼리가 비어 있습니다.");
   }
 
-  // Strip string literals when checking for stacked statements or forbidden keywords.
-  const withoutStrings = withoutComments.replace(/'([^'\\]|\\.)*'/g, "''");
+  // Strip string literals when checking for stacked statements, forbidden keywords, and table references.
+  const withoutStrings = withoutComments
+    .replace(/'([^'\\]|\\.)*'/g, "''")
+    .replace(/"([^"\\]|\\.)*"/g, '""');
+
   if (withoutStrings.includes(";")) {
     throw new Error("다중 SQL 문(세미콜론)은 허용되지 않습니다.");
   }
@@ -136,6 +190,62 @@ function validateAndPrepareCustomSql(rawSql: string, tableId: string): string {
 
   if (!/\{\{TABLE\}\}/.test(withoutComments)) {
     throw new Error("쿼리의 FROM 절에는 반드시 `{{TABLE}}` 플레이스홀더를 사용해야 합니다.");
+  }
+
+  // Replace {{TABLE}} with a safe sentinel and mask EXTRACT/TRIM/SUBSTRING bodies that contain FROM.
+  const tableCheckSql = maskFromInsideFunctions(
+    withoutStrings.replace(/`?\{\{TABLE\}\}`?/g, "__BOXOFFICE_TABLE__")
+  );
+
+  // Collect CTE names declared via WITH <cte> AS ( ... )
+  const allowedRelations = new Set<string>(["__boxoffice_table__"]);
+  const cteRegex = /\b(?:WITH|,)\s*(`?[a-zA-Z_][a-zA-Z0-9_]*`?)\s+AS\s*\(/gi;
+  let cteMatch: RegExpExecArray | null;
+  while ((cteMatch = cteRegex.exec(tableCheckSql)) !== null) {
+    allowedRelations.add(cteMatch[1].replace(/`/g, "").toLowerCase());
+  }
+
+  // Inspect every FROM / JOIN target to block any external or other table references.
+  const fromJoinRegex = /\b(?:FROM|JOIN)\s+/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fromJoinRegex.exec(tableCheckSql)) !== null) {
+    const rest = tableCheckSql.slice(match.index + match[0].length);
+    if (rest.startsWith("(") || /^UNNEST\s*\(/i.test(rest)) {
+      continue;
+    }
+
+    const tokenMatch = rest.match(
+      /^(`[^`]+`(?:\.`[^`]+`)*|[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)/
+    );
+    if (!tokenMatch) {
+      throw new Error("FROM/JOIN 절의 테이블 형식을 확인할 수 없습니다.");
+    }
+
+    const rawTarget = tokenMatch[1];
+    if (rawTarget.includes(".")) {
+      throw new Error("허용된 테이블({{TABLE}}) 외의 다른 테이블 참조는 금지됩니다.");
+    }
+
+    const normalizedTarget = rawTarget.replace(/`/g, "").toLowerCase();
+    if (!allowedRelations.has(normalizedTarget)) {
+      throw new Error(
+        `허용되지 않은 테이블 참조('${rawTarget}')가 감지되었습니다. \`{{TABLE}}\` 또는 CTE만 사용할 수 있습니다.`
+      );
+    }
+
+    // Disallow implicit comma-joins (e.g., FROM {{TABLE}} a, other_table)
+    let afterTarget = rest.slice(rawTarget.length).trimStart();
+    if (/^AS\s+[a-zA-Z_][a-zA-Z0-9_]*/i.test(afterTarget)) {
+      afterTarget = afterTarget.replace(/^AS\s+[a-zA-Z_][a-zA-Z0-9_]*/i, "").trimStart();
+    } else {
+      const aliasMatch = afterTarget.match(/^([a-zA-Z_][a-zA-Z0-9_]*)/);
+      if (aliasMatch && !CLAUSE_KEYWORDS.has(aliasMatch[1].toLowerCase())) {
+        afterTarget = afterTarget.slice(aliasMatch[1].length).trimStart();
+      }
+    }
+    if (afterTarget.startsWith(",")) {
+      throw new Error("보안을 위해 FROM 절의 콤마(,) 조인은 허용되지 않습니다.");
+    }
   }
 
   return withoutComments.replace(/`?\{\{TABLE\}\}`?/g, `\`${tableId}\``);
@@ -241,6 +351,7 @@ function createMcpServer(): McpServer {
       const [rawRows] = await bigquery.query({
         query,
         params: { years },
+        maximumBytesBilled: MAX_BYTES_BILLED,
       });
 
       const rows: MonthlyBoxofficeRow[] = (rawRows as Record<string, unknown>[]).map((r) => ({
@@ -319,6 +430,7 @@ function createMcpServer(): McpServer {
       const [rawRows] = await bigquery.query({
         query,
         params: { year: Number(year) },
+        maximumBytesBilled: MAX_BYTES_BILLED,
       });
 
       const rows: TopMovieRow[] = (rawRows as Record<string, unknown>[]).map((r) => ({
@@ -411,6 +523,7 @@ function createMcpServer(): McpServer {
       const [rawRows] = await bigquery.query({
         query,
         params: { movies: uniqueMovies },
+        maximumBytesBilled: MAX_BYTES_BILLED,
       });
 
       const rows: WeeklyTrendRow[] = (rawRows as Record<string, unknown>[]).map((r) => ({
@@ -504,6 +617,7 @@ function createMcpServer(): McpServer {
       const [rawRows] = await bigquery.query({
         query,
         params: { year: Number(year) },
+        maximumBytesBilled: MAX_BYTES_BILLED,
       });
 
       const baseRows = (rawRows as Record<string, unknown>[]).map((r) => ({
@@ -597,7 +711,7 @@ function createMcpServer(): McpServer {
 
       const [rawRows] = await bigquery.query({
         query: preparedSql,
-        maximumBytesBilled: "1000000000",
+        maximumBytesBilled: MAX_BYTES_BILLED,
       });
 
       const numericKeys = new Set(series.map((s) => s.key));
