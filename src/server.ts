@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BigQuery } from "@google-cloud/bigquery";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   registerAppResource,
@@ -204,7 +205,15 @@ function createMcpServer(): McpServer {
           .default("audience")
           .describe("기본 표시 지표 (audience: 관객수, sales: 매출액, movie_count: 상영 영화 수)"),
       },
-      _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
+      _meta: {
+        ui: { resourceUri: UI_RESOURCE_URI },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "박스오피스 대시보드" },
+            { type: "global", title: "박스오피스" },
+          ],
+        },
+      },
     },
     async ({ year, metric }) => {
       const tableId = getTableId();
@@ -634,85 +643,99 @@ function createMcpServer(): McpServer {
   return server;
 }
 
-const app = express();
-app.use(express.json({ limit: "2mb" }));
+async function startServer(): Promise<void> {
+  if (process.argv.includes("--stdio")) {
+    const server = createMcpServer();
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+    return;
+  }
 
-const enablePreview =
-  process.env.NODE_ENV !== "production" || process.env.ENABLE_PREVIEW === "true";
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
 
-if (enablePreview) {
-  app.get("/", (_req: Request, res: Response) => {
-    res.redirect("/preview");
-  });
+  const enablePreview =
+    process.env.NODE_ENV !== "production" || process.env.ENABLE_PREVIEW === "true";
 
-  app.get("/preview", (_req: Request, res: Response) => {
-    res.type("html").send(renderPreviewPageHtml());
-  });
-} else {
-  app.get("/", (_req: Request, res: Response) => {
-    res.json({
-      service: "korea-boxoffice-mcp-app",
-      mcpEndpoint: "/mcp",
-      healthEndpoint: "/health",
+  if (enablePreview) {
+    app.get("/", (_req: Request, res: Response) => {
+      res.redirect("/preview");
     });
+
+    app.get("/preview", (_req: Request, res: Response) => {
+      res.type("html").send(renderPreviewPageHtml());
+    });
+  } else {
+    app.get("/", (_req: Request, res: Response) => {
+      res.json({
+        service: "korea-boxoffice-mcp-app",
+        mcpEndpoint: "/mcp",
+        healthEndpoint: "/health",
+      });
+    });
+  }
+
+  app.get("/health", (_req: Request, res: Response) => {
+    res.json({
+      status: "ok",
+      service: "korea-boxoffice-mcp-app",
+      tableConfigured: Boolean(process.env.BQ_TABLE_ID),
+    });
+  });
+
+  app.post("/mcp", async (req: Request, res: Response) => {
+    const server = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+
+    res.on("close", () => {
+      void transport.close();
+      void server.close();
+    });
+
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      console.error("Error handling /mcp request:", error);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: {
+            code: -32603,
+            message: "Internal server error",
+          },
+          id: null,
+        });
+      }
+    }
+  });
+
+  const methodNotAllowed = (_req: Request, res: Response) => {
+    res.status(405).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32000,
+        message: "Method not allowed.",
+      },
+      id: null,
+    });
+  };
+
+  app.get("/mcp", methodNotAllowed);
+  app.delete("/mcp", methodNotAllowed);
+
+  const port = Number(process.env.PORT) || 8080;
+  app.listen(port, () => {
+    console.log(`Boxoffice MCP Server listening on port ${port}`);
+    if (enablePreview) {
+      console.log(`Local UI Preview: http://localhost:${port}/preview`);
+    }
   });
 }
 
-app.get("/health", (_req: Request, res: Response) => {
-  res.json({
-    status: "ok",
-    service: "korea-boxoffice-mcp-app",
-    tableConfigured: Boolean(process.env.BQ_TABLE_ID),
-  });
-});
-
-app.post("/mcp", async (req: Request, res: Response) => {
-  const server = createMcpServer();
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-  });
-
-  res.on("close", () => {
-    void transport.close();
-    void server.close();
-  });
-
-  try {
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
-  } catch (error) {
-    console.error("Error handling /mcp request:", error);
-    if (!res.headersSent) {
-      res.status(500).json({
-        jsonrpc: "2.0",
-        error: {
-          code: -32603,
-          message: "Internal server error",
-        },
-        id: null,
-      });
-    }
-  }
-});
-
-const methodNotAllowed = (_req: Request, res: Response) => {
-  res.status(405).json({
-    jsonrpc: "2.0",
-    error: {
-      code: -32000,
-      message: "Method not allowed.",
-    },
-    id: null,
-  });
-};
-
-app.get("/mcp", methodNotAllowed);
-app.delete("/mcp", methodNotAllowed);
-
-const port = Number(process.env.PORT) || 8080;
-app.listen(port, () => {
-  console.log(`Boxoffice MCP Server listening on port ${port}`);
-  if (enablePreview) {
-    console.log(`Local UI Preview: http://localhost:${port}/preview`);
-  }
+startServer().catch((err) => {
+  console.error("Failed to start Boxoffice MCP Server:", err);
+  process.exit(1);
 });
