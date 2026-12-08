@@ -40,15 +40,17 @@ const sheetChartSeriesZod = z.object({
   dashed: z.boolean().optional(),
 });
 
+const sheetCellZod = z.union([z.string().max(10000), z.number(), z.null()]);
+
 const sheetChartSpecZod = z.object({
   kind: z.enum(["COLUMN", "BAR", "LINE", "COMBO", "PIE", "DOUGHNUT", "HEATMAP", "NONE"]),
-  title: z.string().min(1),
+  title: z.string().min(1).max(160),
   stackedType: z.enum(["NOT_STACKED", "STACKED", "PERCENT_STACKED"]).optional(),
   domainColumnIndex: z.coerce.number().int().min(0).optional(),
-  xAxisTitle: z.string().optional(),
-  leftAxisTitle: z.string().optional(),
-  rightAxisTitle: z.string().optional(),
-  series: z.array(sheetChartSeriesZod).default([]),
+  xAxisTitle: z.string().max(120).optional(),
+  leftAxisTitle: z.string().max(120).optional(),
+  rightAxisTitle: z.string().max(120).optional(),
+  series: z.array(sheetChartSeriesZod).max(20).default([]),
   heatmapRange: z
     .object({
       startCol: z.coerce.number().int().min(0),
@@ -59,9 +61,9 @@ const sheetChartSpecZod = z.object({
 });
 
 const sheetExtraSectionZod = z.object({
-  title: z.string().min(1),
-  headers: z.array(z.string()).min(1),
-  rows: z.array(z.array(z.union([z.string(), z.number(), z.null()]))),
+  title: z.string().min(1).max(160),
+  headers: z.array(z.string().max(120)).min(1).max(50),
+  rows: z.array(z.array(sheetCellZod).max(50)).max(200),
 });
 
 export const sheetExportInputZodShape = {
@@ -71,18 +73,19 @@ export const sheetExportInputZodShape = {
   spreadsheetId: z
     .string()
     .trim()
+    .max(300)
     .optional()
     .describe("기존 Google Spreadsheet URL 또는 ID (생략 시 환경변수 또는 새 스프레드시트 생성)"),
   includeChart: z
     .boolean()
     .default(true)
     .describe("화면에서 보고 있는 그래프를 Google Sheets 네이티브 차트로 함께 생성할지 여부"),
-  headers: z.array(z.string()).min(1).describe("테이블 헤더 열 이름 배열"),
+  headers: z.array(z.string().max(120)).min(1).max(50).describe("테이블 헤더 열 이름 배열"),
   rows: z
-    .array(z.array(z.union([z.string(), z.number(), z.null()])))
+    .array(z.array(sheetCellZod).max(50))
     .max(2000)
     .describe("테이블 데이터 행 배열"),
-  columnFormats: z.array(sheetNumberFormatZod).optional().describe("열별 숫자 서식"),
+  columnFormats: z.array(sheetNumberFormatZod).max(50).optional().describe("열별 숫자 서식"),
   chart: sheetChartSpecZod.optional().describe("Google Sheets 네이티브 차트 사양"),
   extraSection: sheetExtraSectionZod.optional().describe("하단 보조 요약 테이블 또는 SQL 섹션"),
 };
@@ -779,6 +782,10 @@ export function getExportConfig(hasUserOAuthToken = false): ExportConfigPayload 
   }
 }
 
+export function isUserOAuthRequired(): boolean {
+  return process.env.REQUIRE_USER_OAUTH?.trim().toLowerCase() === "true";
+}
+
 export async function exportToGoogleSheet(
   input: ExportToGoogleSheetInput,
   options?: { userAccessToken?: string }
@@ -786,6 +793,12 @@ export async function exportToGoogleSheet(
   const includeChart = input.includeChart ?? true;
   const userAccessToken = options?.userAccessToken;
   const usedUserOAuth = Boolean(userAccessToken);
+
+  if (isUserOAuthRequired() && !usedUserOAuth) {
+    throw new Error(
+      "이 서버는 사용자 OAuth 2.0 인증이 필수로 설정되어 있습니다(REQUIRE_USER_OAUTH=true). Gemini Enterprise에서 Google 계정 연동을 완료한 뒤 다시 시도해 주세요."
+    );
+  }
   const targetSpreadsheetId =
     parseSpreadsheetId(input.spreadsheetId) ??
     (usedUserOAuth ? null : parseSpreadsheetId(process.env.GOOGLE_SPREADSHEET_ID));

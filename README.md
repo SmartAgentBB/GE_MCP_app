@@ -107,6 +107,7 @@ npm start
    - Token URL: `https://oauth2.googleapis.com/token`
    - Scopes: `https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/drive.file`
    - `Use HTTP Basic Authentication` 체크 해제 권장, Client ID / Client Secret 입력 (Workspace 조직에서 서드파티 앱 제한 시 관리 콘솔에서 해당 Client ID를 신뢰할 수 있는 앱으로 허용)
+   - *(엄격한 운영 환경에서는 Cloud Run 환경변수에 `REQUIRE_USER_OAUTH=true`를 설정해 사용자 OAuth 토큰 없는 서비스 계정 폴백 저장을 원천 차단할 수 있습니다.)*
 
 ## Cloud Run 배포 및 Gemini Enterprise 연결
 

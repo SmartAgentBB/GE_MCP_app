@@ -330,45 +330,137 @@ function extractCteNames(sql: string): Set<string> {
   return cteNames;
 }
 
+function stripSqlCommentsAndMaskStrings(rawSql: string): {
+  sqlForExecution: string;
+  maskedSql: string;
+} {
+  let execBuf = "";
+  let maskBuf = "";
+  let i = 0;
+
+  const isRawPrefix = (quotePos: number) =>
+    quotePos > 0 &&
+    (rawSql[quotePos - 1] === "r" || rawSql[quotePos - 1] === "R") &&
+    (quotePos === 1 || !/[a-zA-Z0-9_]/.test(rawSql[quotePos - 2]));
+
+  while (i < rawSql.length) {
+    const ch = rawSql[i];
+
+    // Block comment /* ... */
+    if (ch === "/" && rawSql[i + 1] === "*") {
+      const closeIdx = rawSql.indexOf("*/", i + 2);
+      if (closeIdx === -1) {
+        throw new Error("닫히지 않은 SQL 블록 주석(/*)이 있습니다.");
+      }
+      execBuf += " ";
+      maskBuf += " ";
+      i = closeIdx + 2;
+      continue;
+    }
+
+    // Line comments: -- ... or # ... (outside strings/identifiers)
+    if ((ch === "-" && rawSql[i + 1] === "-") || ch === "#") {
+      while (i < rawSql.length && rawSql[i] !== "\n" && rawSql[i] !== "\r") {
+        i++;
+      }
+      execBuf += " ";
+      maskBuf += " ";
+      continue;
+    }
+
+    // Backtick-quoted identifier `...`
+    if (ch === "`") {
+      let end = i + 1;
+      while (end < rawSql.length) {
+        if (rawSql[end] === "\\") {
+          end += 2;
+          continue;
+        }
+        if (rawSql[end] === "`") {
+          end++;
+          break;
+        }
+        end++;
+      }
+      const ident = rawSql.slice(i, end);
+      execBuf += ident;
+      maskBuf += ident;
+      i = end;
+      continue;
+    }
+
+    // Triple-quoted or single/double-quoted string literal
+    if (ch === "'" || ch === '"') {
+      const isTriple = rawSql[i + 1] === ch && rawSql[i + 2] === ch;
+      const delim = isTriple ? ch.repeat(3) : ch;
+      const rawMode = isRawPrefix(i);
+      let end = i + delim.length;
+      let closed = false;
+
+      while (end < rawSql.length) {
+        if (!rawMode && rawSql[end] === "\\") {
+          end += 2;
+          continue;
+        }
+        if (rawSql.startsWith(delim, end)) {
+          end += delim.length;
+          closed = true;
+          break;
+        }
+        end++;
+      }
+
+      if (!closed) {
+        throw new Error("SQL 문자열 리터럴이 올바르게 닫히지 않았습니다.");
+      }
+
+      execBuf += rawSql.slice(i, end);
+      maskBuf += "''";
+      i = end;
+      continue;
+    }
+
+    execBuf += ch;
+    maskBuf += ch;
+    i++;
+  }
+
+  return {
+    sqlForExecution: execBuf.trim().replace(/;+\s*$/, "").trim(),
+    maskedSql: maskBuf.trim().replace(/;+\s*$/, "").trim(),
+  };
+}
+
 /**
  * Validates that a custom BigQuery SQL query is read-only (SELECT/WITH), single-statement,
  * and references ONLY the {{TABLE}} placeholder (plus CTE aliases declared inside the query)
  * before substituting the validated table ID.
  */
 export function validateAndPrepareCustomSql(rawSql: string, tableId: string): string {
-  const withoutComments = rawSql
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/--[^\r\n]*/g, " ")
-    .trim()
-    .replace(/;+\s*$/, "")
-    .trim();
+  const { sqlForExecution, maskedSql } = stripSqlCommentsAndMaskStrings(rawSql);
 
-  if (!withoutComments) {
+  if (!sqlForExecution || !maskedSql) {
     throw new Error("SQL 쿼리가 비어 있습니다.");
   }
 
-  const withoutStrings = withoutComments
-    .replace(/'([^'\\]|\\.)*'/g, "''")
-    .replace(/"([^"\\]|\\.)*"/g, '""');
-
-  if (withoutStrings.includes(";")) {
+  if (maskedSql.includes(";")) {
     throw new Error("다중 SQL 문(세미콜론)은 허용되지 않습니다.");
   }
 
-  if (!/^(SELECT|WITH)\b/i.test(withoutComments)) {
+  if (!/^(SELECT|WITH)\b/i.test(maskedSql)) {
     throw new Error("SELECT 또는 WITH로 시작하는 읽기 전용 쿼리만 허용됩니다.");
   }
 
-  if (FORBIDDEN_SQL_KEYWORDS.test(withoutStrings)) {
+  if (FORBIDDEN_SQL_KEYWORDS.test(maskedSql)) {
     throw new Error("허용되지 않는 SQL 키워드가 포함되어 있습니다.");
   }
 
-  if (!/\{\{TABLE\}\}/.test(withoutComments)) {
+  if (!/\{\{TABLE\}\}/.test(maskedSql)) {
     throw new Error("쿼리의 FROM 절에는 반드시 `{{TABLE}}` 플레이스홀더를 사용해야 합니다.");
   }
 
   const tableCheckSql = maskFromInsideFunctions(
-    withoutStrings.replace(/`?\{\{TABLE\}\}`?/g, "__BOXOFFICE_TABLE__")
+    maskedSql.replace(/`?\{\{TABLE\}\}`?/g, "__BOXOFFICE_TABLE__")
   );
 
   const allowedRelations = extractCteNames(tableCheckSql);
@@ -413,7 +505,28 @@ export function validateAndPrepareCustomSql(rawSql: string, tableId: string): st
     assertNoCommaJoinAfterRelation(rest.slice(rawTarget.length));
   }
 
-  return withoutComments.replace(/`?\{\{TABLE\}\}`?/g, `\`${tableId}\``);
+  return sqlForExecution.replace(/`?\{\{TABLE\}\}`?/g, `\`${tableId}\``);
+}
+
+function logToolAudit(entry: {
+  tool: string;
+  authMode: "service_account" | "user_oauth" | "server_default";
+  status: "success" | "error";
+  durationMs: number;
+  rowCount?: number;
+  mode?: string;
+  errorType?: string;
+}): void {
+  const line = JSON.stringify({
+    type: "mcp_tool_audit",
+    timestamp: new Date().toISOString(),
+    ...entry,
+  });
+  if (process.argv.includes("--stdio")) {
+    console.error(line);
+  } else {
+    console.info(line);
+  }
 }
 
 function normalizeCustomCell(value: unknown, forceNumeric: boolean): string | number | null {
@@ -1728,52 +1841,72 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
       _meta: { ui: { resourceUri: UI_RESOURCE_URI } },
     },
     async ({ title, description, sql, chartType, xKey, series }) => {
-      const tableId = getTableId();
-      const bigquery = getBigQueryClient(tableId);
-      const preparedSql = validateAndPrepareCustomSql(sql, tableId);
+      const startedAt = Date.now();
+      try {
+        const tableId = getTableId();
+        const bigquery = getBigQueryClient(tableId);
+        const preparedSql = validateAndPrepareCustomSql(sql, tableId);
 
-      const [rawRows] = await bigquery.query({
-        query: preparedSql,
-        maximumBytesBilled: MAX_BYTES_BILLED,
-      });
+        const [rawRows] = await bigquery.query({
+          query: preparedSql,
+          maximumBytesBilled: MAX_BYTES_BILLED,
+        });
 
-      const numericKeys = new Set(series.map((s) => s.key));
-      const sliced = (rawRows as Record<string, unknown>[]).slice(0, 200);
-      const rows = sliced.map((raw) => {
-        const normalized: Record<string, string | number | null> = {};
-        for (const [k, v] of Object.entries(raw)) {
-          normalized[k] = normalizeCustomCell(v, numericKeys.has(k));
-        }
-        return normalized;
-      });
+        const numericKeys = new Set(series.map((s) => s.key));
+        const sliced = (rawRows as Record<string, unknown>[]).slice(0, 200);
+        const rows = sliced.map((raw) => {
+          const normalized: Record<string, string | number | null> = {};
+          for (const [k, v] of Object.entries(raw)) {
+            normalized[k] = normalizeCustomCell(v, numericKeys.has(k));
+          }
+          return normalized;
+        });
 
-      const typedSeries: CustomSeriesSpec[] = series.map((s) => ({
-        key: s.key,
-        label: s.label,
-        type: s.type,
-        yAxisId: s.yAxisId,
-      }));
+        const typedSeries: CustomSeriesSpec[] = series.map((s) => ({
+          key: s.key,
+          label: s.label,
+          type: s.type,
+          yAxisId: s.yAxisId,
+        }));
 
-      const payload: CustomAnalysisPayload = {
-        view: "custom",
-        title,
-        description,
-        sql: preparedSql,
-        chartType,
-        xKey,
-        series: typedSeries,
-        rows,
-      };
+        const payload: CustomAnalysisPayload = {
+          view: "custom",
+          title,
+          description,
+          sql: preparedSql,
+          chartType,
+          xKey,
+          series: typedSeries,
+          rows,
+        };
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: `'${title}' 맞춤 분석 결과 ${rows.length}건을 조회하여 ${chartType} 차트로 표시했습니다.`,
-          },
-        ],
-        structuredContent: payload,
-      };
+        logToolAudit({
+          tool: "analyze_custom_boxoffice",
+          authMode: "service_account",
+          status: "success",
+          durationMs: Date.now() - startedAt,
+          rowCount: rows.length,
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `'${title}' 맞춤 분석 결과 ${rows.length}건을 조회하여 ${chartType} 차트로 표시했습니다.`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        logToolAudit({
+          tool: "analyze_custom_boxoffice",
+          authMode: "service_account",
+          status: "error",
+          durationMs: Date.now() - startedAt,
+          errorType: err instanceof Error ? err.name : "Error",
+        });
+        throw err;
+      }
     }
   );
 
@@ -1835,26 +1968,48 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
       },
     },
     async (args) => {
-      const result = await exportToGoogleSheet(args, {
-        userAccessToken: context?.userAccessToken,
-      });
-      const actionLabel =
-        result.mode === "appended_tab"
-          ? `기존 스프레드시트에 '${result.sheetTitle}' 탭을 추가`
-          : `새 스프레드시트 '${args.title}'('${result.sheetTitle}' 탭)을 생성`;
-      const chartLabel = result.chartCreated
-        ? `네이티브 차트(${result.chartKind}) 포함`
-        : "테이블 데이터 저장";
+      const startedAt = Date.now();
+      const authMode = context?.userAccessToken ? "user_oauth" : "server_default";
+      try {
+        const result = await exportToGoogleSheet(args, {
+          userAccessToken: context?.userAccessToken,
+        });
+        const actionLabel =
+          result.mode === "appended_tab"
+            ? `기존 스프레드시트에 '${result.sheetTitle}' 탭을 추가`
+            : `새 스프레드시트 '${args.title}'('${result.sheetTitle}' 탭)을 생성`;
+        const chartLabel = result.chartCreated
+          ? `네이티브 차트(${result.chartKind}) 포함`
+          : "테이블 데이터 저장";
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Google Sheets 저장 완료 (${actionLabel}, ${result.rowCount}행, ${chartLabel}): ${result.spreadsheetUrl}`,
-          },
-        ],
-        structuredContent: result,
-      };
+        logToolAudit({
+          tool: "export_to_google_sheet",
+          authMode,
+          status: "success",
+          durationMs: Date.now() - startedAt,
+          rowCount: result.rowCount,
+          mode: result.mode,
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Google Sheets 저장 완료 (${actionLabel}, ${result.rowCount}행, ${chartLabel}): ${result.spreadsheetUrl}`,
+            },
+          ],
+          structuredContent: result,
+        };
+      } catch (err) {
+        logToolAudit({
+          tool: "export_to_google_sheet",
+          authMode,
+          status: "error",
+          durationMs: Date.now() - startedAt,
+          errorType: err instanceof Error ? err.name : "Error",
+        });
+        throw err;
+      }
     }
   );
 
@@ -1870,6 +2025,12 @@ async function startServer(): Promise<void> {
   }
 
   const app = express();
+  app.disable("x-powered-by");
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    next();
+  });
   app.use(express.json({ limit: "2mb" }));
 
   const enablePreview =

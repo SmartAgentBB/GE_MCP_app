@@ -16,10 +16,12 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
 
-COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+COPY --chown=node:node package*.json ./
+RUN npm ci --omit=dev && npm cache clean --force && chown -R node:node /app
 
-COPY --from=builder /app/dist ./dist
+COPY --chown=node:node --from=builder /app/dist ./dist
+
+USER node
 
 EXPOSE 8080
 
