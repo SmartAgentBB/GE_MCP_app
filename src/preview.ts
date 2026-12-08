@@ -4,7 +4,7 @@ export function renderPreviewPageHtml(): string {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Boxoffice MCP App - 로컬 프리뷰 호스트</title>
+    <title>Boxoffice MCP App (2010~2025) - 로컬 프리뷰 호스트</title>
     <style>
       * {
         box-sizing: border-box;
@@ -20,7 +20,7 @@ export function renderPreviewPageHtml(): string {
         color: #e2e8f0;
       }
       .shell {
-        max-width: 1100px;
+        max-width: 1140px;
         margin: 0 auto;
         padding: 16px;
         display: flex;
@@ -44,8 +44,15 @@ export function renderPreviewPageHtml(): string {
         display: flex;
         flex-wrap: wrap;
         justify-content: space-between;
-        align-items: center;
+        align-items: flex-start;
         gap: 10px;
+      }
+      .host-top-right {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin-left: auto;
       }
       .host-title h1 {
         margin: 0;
@@ -145,7 +152,7 @@ export function renderPreviewPageHtml(): string {
       iframe#mcp-app-frame {
         display: block;
         width: 100%;
-        height: 620px;
+        height: 680px;
         border: none;
       }
       .log-panel {
@@ -177,39 +184,49 @@ export function renderPreviewPageHtml(): string {
       <section class="host-bar">
         <div class="host-top">
           <div class="host-title">
-            <h1>Gemini Enterprise 로컬 프리뷰 호스트</h1>
+            <h1>Gemini Enterprise 로컬 프리뷰 호스트 (2010~2025)</h1>
             <p>샌드박스 iframe(ui://boxoffice/dashboard)과 MCP Apps JSON-RPC 브리지를 로컬에서 시뮬레이션합니다.</p>
           </div>
-          <span id="bridge-status" class="badge">위젯 초기화 대기 중...</span>
+          <div class="host-top-right">
+            <span id="bridge-status" class="badge">위젯 초기화 대기 중...</span>
+            <div class="seg" role="group" aria-label="테마">
+              <button type="button" id="theme-light" class="btn active">라이트 모드</button>
+              <button type="button" id="theme-dark" class="btn">다크 모드</button>
+            </div>
+          </div>
         </div>
 
         <div class="controls-row">
-          <div class="seg" role="group" aria-label="데이터 소스">
-            <button type="button" id="mode-live" class="btn active">실제 BigQuery (/mcp)</button>
-            <button type="button" id="mode-mock" class="btn">샘플 데이터 (Mock)</button>
-          </div>
-
-          <div class="seg" role="group" aria-label="테마">
-            <button type="button" id="theme-light" class="btn active">라이트 모드</button>
-            <button type="button" id="theme-dark" class="btn">다크 모드</button>
-          </div>
-
-          <button type="button" class="btn" data-tool="get_monthly_boxoffice" data-args='{"year":"ALL"}'>
-            월별 박스오피스
+          <button type="button" class="btn" data-tool="get_yearly_overview" data-args='{"startYear":2010,"endYear":2025,"benchmarkYear":2019}'>
+            연간 산업 결산
           </button>
-          <button type="button" class="btn" data-tool="get_top_movies" data-args='{"year":"2024","metric":"audience"}'>
-            2024 Top 20
+          <button type="button" class="btn" data-tool="get_monthly_boxoffice" data-args='{"startYear":2010,"endYear":2025,"compareTarget":"2019","metric":"audience","displayMode":"heatmap"}'>
+            시즌성 히트맵
           </button>
-          <button type="button" class="btn" data-tool="get_weekly_movie_trend" data-args='{"movies":["파묘","범죄도시4"],"alignMode":"release_week"}'>
-            주간 추이 (파묘·범죄도시4)
+          <button type="button" class="btn" data-tool="get_top_movies" data-args='{"scope":"ALL","metric":"audience","countryFilter":"ALL"}'>
+            역대 Top 20
           </button>
-          <button type="button" class="btn" data-tool="get_distributor_share" data-args='{"year":"2024","groupBy":"distributor"}'>
-            배급사 점유율
+          <button type="button" class="btn" data-tool="get_weekly_movie_trend" data-args='{"movies":["명량","극한직업","기생충","서울의 봄","파묘"],"alignMode":"release_week"}'>
+            주간·드롭률 비교
+          </button>
+          <button type="button" class="btn" data-tool="get_distributor_share" data-args='{"mode":"trend","startYear":2010,"endYear":2025,"groupBy":"distributor"}'>
+            배급사 16년 추이
           </button>
           <button type="button" class="btn" id="btn-custom-preset">
-            자유 분석 (상영작수·매출)
+            자유 분석 (객단가)
           </button>
           <button type="button" id="btn-list-tools" class="btn">tools/list 확인</button>
+        </div>
+
+        <div class="controls-row">
+          <input
+            type="password"
+            id="oauth-token-input"
+            class="btn"
+            style="flex: 1; min-width: 280px; text-align: left; font-weight: 400; cursor: text;"
+            placeholder="선택: 사용자 OAuth Access Token (ya29....) — Gemini Enterprise 3LO 테스트용"
+            autocomplete="off"
+          />
         </div>
 
         <div id="fallback-notice" class="notice"></div>
@@ -234,8 +251,8 @@ export function renderPreviewPageHtml(): string {
         const statusBadge = document.getElementById("bridge-status");
         const fallbackNotice = document.getElementById("fallback-notice");
         const logOutput = document.getElementById("log-output");
+        const oauthTokenInput = document.getElementById("oauth-token-input");
 
-        let dataMode = "live";
         let currentTheme = "light";
         let rpcSeq = 1;
         let initialized = false;
@@ -295,12 +312,17 @@ export function renderPreviewPageHtml(): string {
         }
 
         async function callMcpEndpoint(method, params) {
+          const reqHeaders = {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          };
+          const userToken = oauthTokenInput && oauthTokenInput.value ? oauthTokenInput.value.trim() : "";
+          if (userToken) {
+            reqHeaders.Authorization = "Bearer " + userToken;
+          }
           const res = await fetch("/mcp", {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json, text/event-stream",
-            },
+            headers: reqHeaders,
             body: JSON.stringify({
               jsonrpc: "2.0",
               id: rpcSeq++,
@@ -328,294 +350,35 @@ export function renderPreviewPageHtml(): string {
           return parsed.result;
         }
 
-        // Mock dataset for offline/unauthenticated UI verification
-        function runMockTool(name, args) {
-          const a = args || {};
-          if (name === "get_monthly_boxoffice") {
-            const year = a.year || "ALL";
-            const metric = a.metric || "audience";
-            const y24 = [
-              { year: 2024, month: 1, total_audience: 7850000, total_sales: 76200000000, movie_count: 142, korean_audience: 3200000, foreign_audience: 4650000 },
-              { year: 2024, month: 2, total_audience: 11420000, total_sales: 111800000000, movie_count: 138, korean_audience: 8950000, foreign_audience: 2470000 },
-              { year: 2024, month: 3, total_audience: 11680000, total_sales: 114500000000, movie_count: 155, korean_audience: 8400000, foreign_audience: 3280000 },
-              { year: 2024, month: 4, total_audience: 9320000, total_sales: 90100000000, movie_count: 149, korean_audience: 7100000, foreign_audience: 2220000 },
-              { year: 2024, month: 5, total_audience: 11250000, total_sales: 109400000000, movie_count: 164, korean_audience: 8250000, foreign_audience: 3000000 },
-              { year: 2024, month: 6, total_audience: 10840000, total_sales: 105200000000, movie_count: 151, korean_audience: 3900000, foreign_audience: 6940000 },
-              { year: 2024, month: 7, total_audience: 12190000, total_sales: 119600000000, movie_count: 158, korean_audience: 6450000, foreign_audience: 5740000 },
-              { year: 2024, month: 8, total_audience: 11950000, total_sales: 116100000000, movie_count: 161, korean_audience: 7400000, foreign_audience: 4550000 },
-              { year: 2024, month: 9, total_audience: 9870000, total_sales: 96300000000, movie_count: 147, korean_audience: 7600000, foreign_audience: 2270000 },
-              { year: 2024, month: 10, total_audience: 6420000, total_sales: 62500000000, movie_count: 169, korean_audience: 3800000, foreign_audience: 2620000 },
-              { year: 2024, month: 11, total_audience: 7150000, total_sales: 69800000000, movie_count: 162, korean_audience: 3400000, foreign_audience: 3750000 },
-              { year: 2024, month: 12, total_audience: 13180000, total_sales: 128900000000, movie_count: 154, korean_audience: 8650000, foreign_audience: 4530000 },
-            ];
-            const y25 = [
-              { year: 2025, month: 1, total_audience: 9120000, total_sales: 89400000000, movie_count: 146, korean_audience: 5600000, foreign_audience: 3520000 },
-              { year: 2025, month: 2, total_audience: 7480000, total_sales: 73100000000, movie_count: 134, korean_audience: 4100000, foreign_audience: 3380000 },
-              { year: 2025, month: 3, total_audience: 8240000, total_sales: 81200000000, movie_count: 159, korean_audience: 3750000, foreign_audience: 4490000 },
-              { year: 2025, month: 4, total_audience: 7690000, total_sales: 75300000000, movie_count: 152, korean_audience: 5120000, foreign_audience: 2570000 },
-              { year: 2025, month: 5, total_audience: 9850000, total_sales: 97200000000, movie_count: 168, korean_audience: 4820000, foreign_audience: 5030000 },
-              { year: 2025, month: 6, total_audience: 9410000, total_sales: 92800000000, movie_count: 149, korean_audience: 4210000, foreign_audience: 5200000 },
-              { year: 2025, month: 7, total_audience: 11040000, total_sales: 109100000000, movie_count: 163, korean_audience: 5900000, foreign_audience: 5140000 },
-              { year: 2025, month: 8, total_audience: 10680000, total_sales: 105400000000, movie_count: 166, korean_audience: 6250000, foreign_audience: 4430000 },
-              { year: 2025, month: 9, total_audience: 8120000, total_sales: 79900000000, movie_count: 145, korean_audience: 4680000, foreign_audience: 3440000 },
-              { year: 2025, month: 10, total_audience: 7350000, total_sales: 72100000000, movie_count: 171, korean_audience: 4120000, foreign_audience: 3230000 },
-              { year: 2025, month: 11, total_audience: 7890000, total_sales: 77800000000, movie_count: 157, korean_audience: 3560000, foreign_audience: 4330000 },
-              { year: 2025, month: 12, total_audience: 12050000, total_sales: 119200000000, movie_count: 160, korean_audience: 6150000, foreign_audience: 5900000 },
-            ];
-            const enrich = (r) => {
-              const kRatio = r.total_audience > 0 ? r.korean_audience / r.total_audience : 0.5;
-              const kSales = Math.round(r.total_sales * kRatio);
-              const kMovies = Math.round(r.movie_count * 0.42);
-              return {
-                ...r,
-                korean_sales: kSales,
-                foreign_sales: r.total_sales - kSales,
-                korean_movie_count: kMovies,
-                foreign_movie_count: r.movie_count - kMovies,
-              };
-            };
-            const rows = (year === "2024" ? y24 : year === "2025" ? y25 : y24.concat(y25)).map(enrich);
-            return {
-              content: [{ type: "text", text: "[Mock] " + year + " 월별 박스오피스 샘플 데이터" }],
-              structuredContent: { view: "monthly", year, metric, rows },
-            };
-          }
-
-          if (name === "get_top_movies") {
-            const year = a.year || "2024";
-            const metric = a.metric || "audience";
-            const list24 = [
-              { movie_name: "파묘", release_date: "2024-02-22", distributor: "(주)쇼박스", country: "한국", genre: "미스터리", year_audience: 11914784, year_sales: 115157490414, cumulative_audience: 11914784 },
-              { movie_name: "범죄도시4", release_date: "2024-04-24", distributor: "주식회사 에이비오엔터테인먼트", country: "한국", genre: "액션", year_audience: 11502779, year_sales: 110050000000, cumulative_audience: 11502779 },
-              { movie_name: "인사이드 아웃 2", release_date: "2024-06-12", distributor: "월트디즈니컴퍼니코리아", country: "미국", genre: "애니메이션", year_audience: 8799013, year_sales: 84510000000, cumulative_audience: 8799013 },
-              { movie_name: "베테랑2", release_date: "2024-09-13", distributor: "(주)씨제이이엔엠", country: "한국", genre: "액션", year_audience: 7525339, year_sales: 72480000000, cumulative_audience: 7525339 },
-              { movie_name: "파일럿", release_date: "2024-07-31", distributor: "롯데컬처웍스(주)롯데엔터테인먼트", country: "한국", genre: "코미디", year_audience: 4718036, year_sales: 44120000000, cumulative_audience: 4718036 },
-              { movie_name: "서울의 봄", release_date: "2023-11-22", distributor: "플러스엠 엔터테인먼트", country: "한국", genre: "드라마", year_audience: 4265120, year_sales: 41890000000, cumulative_audience: 13128419 },
-              { movie_name: "웡카", release_date: "2024-01-31", distributor: "워너브러더스 코리아(주)", country: "미국", genre: "판타지", year_audience: 3531717, year_sales: 34050000000, cumulative_audience: 3531717 },
-              { movie_name: "모아나 2", release_date: "2024-11-27", distributor: "월트디즈니컴퍼니코리아", country: "미국", genre: "애니메이션", year_audience: 3352000, year_sales: 31900000000, cumulative_audience: 3352000 },
-              { movie_name: "소방관", release_date: "2024-12-04", distributor: "(주)바이포엠스튜디오", country: "한국", genre: "드라마", year_audience: 3317000, year_sales: 31200000000, cumulative_audience: 3317000 },
-              { movie_name: "하얼빈", release_date: "2024-12-24", distributor: "(주)씨제이이엔엠", country: "한국", genre: "드라마", year_audience: 2750000, year_sales: 26400000000, cumulative_audience: 2750000 },
-              { movie_name: "데드풀과 울버린", release_date: "2024-07-24", distributor: "월트디즈니컴퍼니코리아", country: "미국", genre: "액션", year_audience: 1995000, year_sales: 20100000000, cumulative_audience: 1995000 },
-              { movie_name: "탈주", release_date: "2024-07-03", distributor: "플러스엠 엔터테인먼트", country: "한국", genre: "액션", year_audience: 2561000, year_sales: 24500000000, cumulative_audience: 2561000 },
-              { movie_name: "에이리언: 로물루스", release_date: "2024-08-14", distributor: "월트디즈니컴퍼니코리아", country: "미국", genre: "SF", year_audience: 2021000, year_sales: 20400000000, cumulative_audience: 2021000 },
-              { movie_name: "위키드", release_date: "2024-11-20", distributor: "유니버설픽쳐스인터내셔널 코리아", country: "미국", genre: "뮤지컬", year_audience: 2050000, year_sales: 20800000000, cumulative_audience: 2050000 },
-              { movie_name: "핸섬가이즈", release_date: "2024-06-26", distributor: "(주)넥스트엔터테인먼트월드(NEW)", country: "한국", genre: "코미디", year_audience: 1774000, year_sales: 16900000000, cumulative_audience: 1774000 },
-              { movie_name: "시민덕희", release_date: "2024-01-24", distributor: "(주)쇼박스", country: "한국", genre: "드라마", year_audience: 1710000, year_sales: 16200000000, cumulative_audience: 1710000 },
-              { movie_name: "듄: 파트2", release_date: "2024-02-28", distributor: "워너브러더스 코리아(주)", country: "미국", genre: "SF", year_audience: 2012000, year_sales: 23400000000, cumulative_audience: 2012000 },
-              { movie_name: "쿵푸팬더4", release_date: "2024-04-10", distributor: "유니버설픽쳐스인터내셔널 코리아", country: "미국", genre: "애니메이션", year_audience: 1776000, year_sales: 16800000000, cumulative_audience: 1776000 },
-              { movie_name: "건국전쟁", release_date: "2024-02-01", distributor: "다큐스토리", country: "한국", genre: "다큐멘터리", year_audience: 1173000, year_sales: 10900000000, cumulative_audience: 1173000 },
-              { movie_name: "사랑의 하츄핑", release_date: "2024-08-07", distributor: "(주)쇼박스", country: "한국", genre: "애니메이션", year_audience: 1240000, year_sales: 11300000000, cumulative_audience: 1240000 },
-            ];
-            const list25 = [
-              { movie_name: "미키 17", release_date: "2025-02-28", distributor: "워너브러더스 코리아(주)", country: "미국", genre: "SF", year_audience: 5420000, year_sales: 55100000000, cumulative_audience: 5420000 },
-              { movie_name: "야당", release_date: "2025-04-16", distributor: "플러스엠 엔터테인먼트", country: "한국", genre: "범죄", year_audience: 4180000, year_sales: 40600000000, cumulative_audience: 4180000 },
-              { movie_name: "승부", release_date: "2025-03-26", distributor: "(주)바이포엠스튜디오", country: "한국", genre: "드라마", year_audience: 3290000, year_sales: 31800000000, cumulative_audience: 3290000 },
-              { movie_name: "하얼빈", release_date: "2024-12-24", distributor: "(주)씨제이이엔엠", country: "한국", genre: "드라마", year_audience: 2950000, year_sales: 28700000000, cumulative_audience: 5700000 },
-              { movie_name: "히트맨2", release_date: "2025-01-22", distributor: "(주)바이포엠스튜디오", country: "한국", genre: "코미디", year_audience: 2540000, year_sales: 24300000000, cumulative_audience: 2540000 },
-              { movie_name: "검은 수녀들", release_date: "2025-01-24", distributor: "(주)넥스트엔터테인먼트월드(NEW)", country: "한국", genre: "미스터리", year_audience: 1960000, year_sales: 18900000000, cumulative_audience: 1960000 },
-              { movie_name: "캡틴 아메리카: 브레이브 뉴 월드", release_date: "2025-02-12", distributor: "월트디즈니컴퍼니코리아", country: "미국", genre: "액션", year_audience: 1820000, year_sales: 18400000000, cumulative_audience: 1820000 },
-              { movie_name: "말할 수 없는 비밀", release_date: "2025-01-27", distributor: "플러스엠 엔터테인먼트", country: "한국", genre: "멜로/로맨스", year_audience: 1150000, year_sales: 11100000000, cumulative_audience: 1150000 },
-              { movie_name: "극장판 진격의 거인 완결편", release_date: "2025-03-13", distributor: "애니플러스", country: "일본", genre: "애니메이션", year_audience: 980000, year_sales: 10200000000, cumulative_audience: 980000 },
-              { movie_name: "소방관", release_date: "2024-12-04", distributor: "(주)바이포엠스튜디오", country: "한국", genre: "드라마", year_audience: 920000, year_sales: 8800000000, cumulative_audience: 4237000 },
-            ];
-            const source = (year === "2025" ? list25 : list24).slice();
-            source.sort((x, y) =>
-              metric === "audience" ? y.year_audience - x.year_audience : y.year_sales - x.year_sales
-            );
-            return {
-              content: [{ type: "text", text: "[Mock] " + year + "년 Top 20 샘플 데이터" }],
-              structuredContent: { view: "top20", year, metric, rows: source },
-            };
-          }
-
-          if (name === "get_weekly_movie_trend") {
-            const movies = Array.isArray(a.movies) && a.movies.length ? a.movies.slice(0, 5) : ["파묘", "범죄도시4"];
-            const alignMode = a.alignMode || "release_week";
-            const curves = [
-              [2200000, 3150000, 2100000, 1450000, 920000, 610000, 420000, 310000, 220000, 160000, 120000, 90000, 65000],
-              [3450000, 2850000, 1980000, 1120000, 740000, 480000, 310000, 200000, 140000, 95000, 60000, 42000, 28000],
-              [1480000, 2120000, 1790000, 1260000, 880000, 590000, 410000, 280000, 190000, 130000, 85000, 55000, 38000],
-            ];
-            const rows = [];
-            movies.forEach((movie, mIdx) => {
-              const seed = movie.split("").reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-              const curve = curves[mIdx % curves.length];
-              const scale = 0.75 + ((seed % 40) / 100);
-              let cum = 0;
-              for (let w = 0; w <= 10; w++) {
-                const aud = Math.round(curve[w] * scale);
-                cum += aud;
-                let weekKey = String(w);
-                if (alignMode === "calendar") {
-                  const baseDate = new Date(2024, 1 + (mIdx * 2), 19 + w * 7);
-                  weekKey = baseDate.toISOString().slice(0, 10);
-                }
-                rows.push({
-                  movie_name: movie,
-                  week_key: weekKey,
-                  weekly_audience: aud,
-                  weekly_sales: aud * 9700,
-                  cumulative_audience: cum,
-                });
-              }
-            });
-            return {
-              content: [{ type: "text", text: "[Mock] " + movies.join(", ") + " 주간 추이 샘플 데이터" }],
-              structuredContent: { view: "weekly", movies, alignMode, rows },
-            };
-          }
-
-          if (name === "analyze_custom_boxoffice") {
-            const xKey = a.xKey || "category";
-            const series = Array.isArray(a.series) ? a.series : [{ key: "value", label: "수치" }];
-            let rows = [];
-            if (xKey === "ym") {
-              const monthly = runMockTool("get_monthly_boxoffice", { year: "ALL" }).structuredContent.rows;
-              rows = monthly.map((m) => ({
-                ym: m.year + "-" + String(m.month).padStart(2, "0"),
-                total_sales: m.total_sales,
-                movie_count: m.movie_count,
-                total_audience: m.total_audience,
-              }));
-            } else if (xKey === "rating") {
-              rows = [
-                { rating: "12세이상관람가", total_audience: 96500000, total_screenings: 4520000 },
-                { rating: "15세이상관람가", total_audience: 79400000, total_screenings: 3810000 },
-                { rating: "전체관람가", total_audience: 39800000, total_screenings: 1940000 },
-                { rating: "청소년관람불가", total_audience: 8900000, total_screenings: 520000 },
-                { rating: "미상", total_audience: 1100000, total_screenings: 90000 },
-              ];
-            } else if (xKey === "weekday_name") {
-              rows = [
-                { weekday_name: "월", avg_audience: 192000 },
-                { weekday_name: "화", avg_audience: 198000 },
-                { weekday_name: "수", avg_audience: 265000 },
-                { weekday_name: "목", avg_audience: 224000 },
-                { weekday_name: "금", avg_audience: 348000 },
-                { weekday_name: "토", avg_audience: 642000 },
-                { weekday_name: "일", avg_audience: 589000 },
-              ];
-            } else if (xKey === "director") {
-              rows = [
-                { director: "장재현", total_audience: 11914784 },
-                { director: "허명행", total_audience: 11502779 },
-                { director: "켈시 만", total_audience: 8799013 },
-                { director: "류승완", total_audience: 7525339 },
-                { director: "봉준호", total_audience: 5420000 },
-                { director: "우민호", total_audience: 5700000 },
-                { director: "김한결", total_audience: 4718036 },
-                { director: "김성수", total_audience: 4265120 },
-                { director: "황병국", total_audience: 4180000 },
-                { director: "곽경택", total_audience: 4237000 },
-              ];
-            } else {
-              rows = [1, 2, 3, 4, 5].map((idx) => {
-                const row = {};
-                row[xKey] = "항목 " + idx;
-                series.forEach((s, sIdx) => {
-                  row[s.key] = (6 - idx) * (sIdx + 1) * 100000;
-                });
-                return row;
-              });
-            }
-            return {
-              content: [{ type: "text", text: "[Mock] '" + (a.title || "맞춤 분석") + "' 샘플 데이터" }],
-              structuredContent: {
-                view: "custom",
-                title: a.title || "맞춤 분석",
-                description: a.description || "",
-                sql: a.sql || "",
-                chartType: a.chartType || "bar",
-                xKey,
-                series,
-                rows,
-              },
-            };
-          }
-
-          const year = a.year || "2024";
-          const groupBy = a.groupBy || "distributor";
-          const distRows = [
-            { name: "월트디즈니컴퍼니코리아", total_audience: 21500000, total_sales: 211000000000, total_screenings: 980000 },
-            { name: "(주)쇼박스", total_audience: 16200000, total_sales: 155000000000, total_screenings: 710000 },
-            { name: "(주)씨제이이엔엠", total_audience: 14900000, total_sales: 144000000000, total_screenings: 685000 },
-            { name: "주식회사 에이비오엔터테인먼트", total_audience: 12100000, total_sales: 115000000000, total_screenings: 540000 },
-            { name: "플러스엠 엔터테인먼트", total_audience: 10800000, total_sales: 104000000000, total_screenings: 520000 },
-            { name: "롯데컬처웍스(주)롯데엔터테인먼트", total_audience: 9700000, total_sales: 92000000000, total_screenings: 495000 },
-            { name: "워너브러더스 코리아(주)", total_audience: 8900000, total_sales: 91000000000, total_screenings: 430000 },
-            { name: "유니버설픽쳐스인터내셔널 코리아", total_audience: 7400000, total_sales: 73000000000, total_screenings: 390000 },
-            { name: "(주)넥스트엔터테인먼트월드(NEW)", total_audience: 5800000, total_sales: 55000000000, total_screenings: 310000 },
-            { name: "(주)바이포엠스튜디오", total_audience: 4900000, total_sales: 47000000000, total_screenings: 260000 },
-            { name: "기타", total_audience: 10900000, total_sales: 103000000000, total_screenings: 780000 },
-          ];
-          const genreRows = [
-            { name: "액션", total_audience: 28500000, total_sales: 279000000000, total_screenings: 1320000 },
-            { name: "드라마", total_audience: 23400000, total_sales: 225000000000, total_screenings: 1180000 },
-            { name: "애니메이션", total_audience: 19800000, total_sales: 189000000000, total_screenings: 960000 },
-            { name: "미스터리", total_audience: 14100000, total_sales: 136000000000, total_screenings: 640000 },
-            { name: "코미디", total_audience: 11200000, total_sales: 106000000000, total_screenings: 580000 },
-            { name: "SF", total_audience: 7600000, total_sales: 81000000000, total_screenings: 370000 },
-            { name: "판타지", total_audience: 5100000, total_sales: 49000000000, total_screenings: 260000 },
-            { name: "범죄", total_audience: 4300000, total_sales: 42000000000, total_screenings: 240000 },
-            { name: "뮤지컬", total_audience: 3100000, total_sales: 32000000000, total_screenings: 170000 },
-            { name: "다큐멘터리", total_audience: 1800000, total_sales: 16500000000, total_screenings: 120000 },
-            { name: "기타", total_audience: 4200000, total_sales: 39500000000, total_screenings: 260000 },
-          ];
-          const factor = year === "2025" ? 0.88 : 1;
-          const base = (groupBy === "genre" ? genreRows : distRows).map((r) => ({
-            name: r.name,
-            total_audience: Math.round(r.total_audience * factor),
-            total_sales: Math.round(r.total_sales * factor),
-            total_screenings: Math.round(r.total_screenings * factor),
-          }));
-          const totalAudience = base.reduce((s, r) => s + r.total_audience, 0);
-          const totalSales = base.reduce((s, r) => s + r.total_sales, 0);
-          const totalScreenings = base.reduce((s, r) => s + r.total_screenings, 0);
-          const rows = base.map((r) => ({
-            ...r,
-            audience_share: Number(((r.total_audience / totalAudience) * 100).toFixed(2)),
-            sales_share: Number(((r.total_sales / totalSales) * 100).toFixed(2)),
-          }));
-          return {
-            content: [{ type: "text", text: "[Mock] " + year + "년 점유율 샘플 데이터" }],
-            structuredContent: { view: "share", year, groupBy, totalAudience, totalSales, totalScreenings, rows },
-          };
-        }
-
-        async function executeTool(name, args, allowAutoFallback) {
-          appendLog("tools/call →", { mode: dataMode, name, arguments: args });
-          if (dataMode === "mock") {
-            const mockRes = runMockTool(name, args);
-            appendLog("tools/call ← (Mock)", mockRes.content?.[0]?.text || "OK");
-            return mockRes;
-          }
-
+        async function executeTool(name, args) {
+          appendLog("tools/call →", { name, arguments: args });
           try {
             const result = await callMcpEndpoint("tools/call", { name, arguments: args });
             if (result && result.isError) {
               const errMsg = result.content?.[0]?.text || "MCP tool returned isError";
               throw new Error(errMsg);
             }
-            appendLog("tools/call ← (BigQuery)", result?.content?.[0]?.text || "OK");
+            appendLog("tools/call ←", result?.content?.[0]?.text || "OK");
+            setStatus("연결됨 (실제 BigQuery)", false);
             setNotice("");
             return result;
           } catch (err) {
             const msg = err && err.message ? err.message : String(err);
+            const isSheetExport = name === "export_to_google_sheet";
             appendLog("tools/call ERROR", msg);
-            if (allowAutoFallback) {
-              setDataMode("mock");
-              setNotice(
-                "실제 BigQuery 조회에 실패하여(사유: " +
-                  msg +
-                  ") 자동으로 '샘플 데이터(Mock)' 모드로 전환했습니다. GCP 인증(gcloud auth application-default login) 후 상단에서 '실제 BigQuery (/mcp)'로 다시 전환할 수 있습니다."
-              );
-              const mockRes = runMockTool(name, args);
-              appendLog("tools/call ← (Auto Mock Fallback)", mockRes.content?.[0]?.text || "OK");
-              return mockRes;
-            }
+            setStatus(isSheetExport ? "Google Sheets 오류" : "BigQuery 오류", true);
+            setNotice(
+              (isSheetExport ? "Google Sheets 저장에 실패했습니다: " : "BigQuery 조회에 실패했습니다: ") +
+                msg
+            );
             return {
               isError: true,
-              content: [{ type: "text", text: "BigQuery 호출 오류: " + msg }],
+              content: [
+                {
+                  type: "text",
+                  text: (isSheetExport ? "Google Sheets 저장 오류: " : "BigQuery 호출 오류: ") + msg,
+                },
+              ],
             };
           }
         }
@@ -626,32 +389,19 @@ export function renderPreviewPageHtml(): string {
           }
         }
 
-        async function simulateHostToolCall(name, args, allowAutoFallback) {
+        async function simulateHostToolCall(name, args) {
           if (!initialized) return;
           postToApp({
             jsonrpc: "2.0",
             method: "ui/notifications/tool-input",
             params: { arguments: args },
           });
-          const result = await executeTool(name, args, allowAutoFallback);
+          const result = await executeTool(name, args);
           postToApp({
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
             params: result,
           });
-        }
-
-        function setDataMode(nextMode) {
-          dataMode = nextMode;
-          document.getElementById("mode-live").className =
-            nextMode === "live" ? "btn active" : "btn";
-          document.getElementById("mode-mock").className =
-            nextMode === "mock" ? "btn active" : "btn";
-          if (nextMode === "live") {
-            setStatus("연결됨 (실제 BigQuery)", false);
-          } else {
-            setStatus("연결됨 (샘플 Mock 모드)", true);
-          }
         }
 
         function setTheme(nextTheme) {
@@ -682,7 +432,7 @@ export function renderPreviewPageHtml(): string {
               id: msg.id,
               result: {
                 protocolVersion: (msg.params && msg.params.protocolVersion) || "2026-01-26",
-                hostInfo: { name: "GE-Local-Preview-Host", version: "1.0.0" },
+                hostInfo: { name: "GE-Local-Preview-Host", version: "2.0.0" },
                 hostCapabilities: {
                   serverTools: {},
                   openLinks: {},
@@ -696,18 +446,19 @@ export function renderPreviewPageHtml(): string {
 
           if (msg.method === "ui/notifications/initialized") {
             initialized = true;
-            setStatus(
-              dataMode === "live" ? "연결됨 (실제 BigQuery)" : "연결됨 (샘플 Mock 모드)",
-              dataMode === "mock"
-            );
-            appendLog("App → Host", "ui/notifications/initialized (초기 차트 로드 시작)");
-            await simulateHostToolCall("get_monthly_boxoffice", { year: "ALL" }, true);
+            setStatus("연결됨 (실제 BigQuery)", false);
+            appendLog("App → Host", "ui/notifications/initialized (연간 산업 결산 로드 시작)");
+            await simulateHostToolCall("get_yearly_overview", {
+              startYear: 2010,
+              endYear: 2025,
+              benchmarkYear: 2019,
+            });
             return;
           }
 
           if (msg.method === "tools/call" && msg.id !== undefined) {
             const p = msg.params || {};
-            const res = await executeTool(p.name, p.arguments || {}, false);
+            const res = await executeTool(p.name, p.arguments || {});
             postToApp({
               jsonrpc: "2.0",
               id: msg.id,
@@ -716,10 +467,23 @@ export function renderPreviewPageHtml(): string {
             return;
           }
 
+          if (msg.method === "ui/open-link" && msg.id !== undefined) {
+            const url = msg.params && msg.params.url;
+            if (typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"))) {
+              window.open(url, "_blank", "noopener,noreferrer");
+            }
+            postToApp({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {},
+            });
+            return;
+          }
+
           if (msg.method === "ui/notifications/size-changed") {
             const h = msg.params && msg.params.height;
             if (typeof h === "number" && h > 0) {
-              frame.style.height = Math.max(520, Math.min(1100, h + 16)) + "px";
+              frame.style.height = Math.max(560, Math.min(1200, h + 16)) + "px";
             }
             return;
           }
@@ -733,16 +497,6 @@ export function renderPreviewPageHtml(): string {
           }
         });
 
-        document.getElementById("mode-live").addEventListener("click", () => {
-          setNotice("");
-          setDataMode("live");
-          simulateHostToolCall("get_monthly_boxoffice", { year: "ALL" }, false);
-        });
-        document.getElementById("mode-mock").addEventListener("click", () => {
-          setNotice("");
-          setDataMode("mock");
-          simulateHostToolCall("get_monthly_boxoffice", { year: "ALL" }, false);
-        });
         document.getElementById("theme-light").addEventListener("click", () => setTheme("light"));
         document.getElementById("theme-dark").addEventListener("click", () => setTheme("dark"));
         document.getElementById("btn-clear-log").addEventListener("click", () => {
@@ -767,26 +521,22 @@ export function renderPreviewPageHtml(): string {
           btn.addEventListener("click", () => {
             const toolName = btn.getAttribute("data-tool");
             const args = JSON.parse(btn.getAttribute("data-args") || "{}");
-            simulateHostToolCall(toolName, args, false);
+            simulateHostToolCall(toolName, args);
           });
         });
 
         document.getElementById("btn-custom-preset").addEventListener("click", () => {
-          simulateHostToolCall(
-            "analyze_custom_boxoffice",
-            {
-              title: "2024~2025 월별 매출액 및 상영 영화 수 추이",
-              description: "월별 박스오피스 총 매출액(막대)과 중복 제외 상영 영화 수(선)를 이중축으로 비교합니다.",
-              sql: "SELECT FORMAT_DATE('%Y-%m', \`날짜\`) AS ym, SUM(\`매출액\`) AS total_sales, COUNT(DISTINCT \`영화명\`) AS movie_count FROM \`{{TABLE}}\` WHERE EXTRACT(YEAR FROM \`날짜\`) IN (2024, 2025) GROUP BY ym ORDER BY ym ASC LIMIT 24",
-              chartType: "combo",
-              xKey: "ym",
-              series: [
-                { key: "total_sales", label: "월별 매출액", type: "bar", yAxisId: "y" },
-                { key: "movie_count", label: "상영 영화 수", type: "line", yAxisId: "y1" },
-              ],
-            },
-            false
-          );
+          simulateHostToolCall("analyze_custom_boxoffice", {
+            title: "2010~2025 연도별 평균 티켓가(객단가) 및 관객수 추이",
+            description: "관람료 상승에 따른 객단가(빨간선)와 연간 총 관객수(막대)의 역설적 괴리를 16년간 추적합니다.",
+            sql: "SELECT CAST(EXTRACT(YEAR FROM \`날짜\`) AS STRING) AS yr, SUM(\`관객수\`) AS total_audience, ROUND(SAFE_DIVIDE(SUM(\`매출액\`), SUM(\`관객수\`))) AS avg_ticket_price FROM \`{{TABLE}}\` WHERE \`날짜\` BETWEEN DATE(2010, 1, 1) AND DATE(2025, 12, 31) GROUP BY yr ORDER BY yr ASC LIMIT 20",
+            chartType: "combo",
+            xKey: "yr",
+            series: [
+              { key: "total_audience", label: "연간 총 관객수", type: "bar", yAxisId: "y" },
+              { key: "avg_ticket_price", label: "평균 티켓가(객단가)", type: "line", yAxisId: "y1" },
+            ],
+          });
         });
 
         async function bootstrap() {

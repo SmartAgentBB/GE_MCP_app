@@ -1,25 +1,37 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApp, useHostStyles } from "@modelcontextprotocol/ext-apps/react";
 import type {
   AlignModeOption,
   BoxofficePayload,
+  CountryFilterOption,
+  ExportConfigPayload,
+  MonthlyDisplayMode,
   MonthlyMetricOption,
-  MonthlyYearOption,
+  MovieSearchCandidate,
+  MovieSearchPayload,
   ShareGroupByOption,
+  ShareViewMode,
+  SheetExportResult,
+  SheetExportSpec,
   TopMetricOption,
-  YearOption,
 } from "../types";
 import { CUSTOM_PRESETS, CustomChart, type CustomPreset } from "./components/CustomChart";
 import { DistributorShareChart } from "./components/DistributorShareChart";
 import { MonthlyChart } from "./components/MonthlyChart";
 import { TopMoviesChart } from "./components/TopMoviesChart";
 import { WeeklyTrendChart } from "./components/WeeklyTrendChart";
+import { YearlyOverviewChart } from "./components/YearlyOverviewChart";
+import { describeChartKindKo } from "./utils/sheetExport";
 
-const DEFAULT_WEEKLY_MOVIES = ["파묘", "범죄도시4"];
+const DEFAULT_WEEKLY_MOVIES = ["명량", "극한직업", "기생충", "서울의 봄", "파묘"];
 
 function extractToolErrorText(result: { content?: Array<{ type: string; text?: string }> }): string {
   const textBlock = result.content?.find((item) => item.type === "text" && item.text);
   return textBlock?.text ?? "도구 실행 중 오류가 발생했습니다.";
+}
+
+function isBoxofficeViewPayload(raw: unknown): raw is BoxofficePayload {
+  return Boolean(raw && typeof raw === "object" && "view" in raw);
 }
 
 export default function App() {
@@ -28,13 +40,26 @@ export default function App() {
   const [toolError, setToolError] = useState<string | null>(null);
   const [lastMovies, setLastMovies] = useState<string[]>(DEFAULT_WEEKLY_MOVIES);
 
+  const exportBuilderRef = useRef<(() => SheetExportSpec) | null>(null);
+  const [exportConfig, setExportConfig] = useState<ExportConfigPayload | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportDraft, setExportDraft] = useState<SheetExportSpec | null>(null);
+  const [spreadsheetIdInput, setSpreadsheetIdInput] = useState("");
+  const [sheetNameInput, setSheetNameInput] = useState("");
+  const [includeChartInput, setIncludeChartInput] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<SheetExportResult | null>(null);
+
   const { app, error } = useApp({
-    appInfo: { name: "boxoffice-dashboard", version: "1.0.0" },
+    appInfo: { name: "boxoffice-dashboard", version: "2.0.0" },
     capabilities: {},
     onAppCreated: (createdApp) => {
       createdApp.ontoolinput = () => {
         setLoading(true);
         setToolError(null);
+        setExportOpen(false);
+        setExportError(null);
       };
 
       createdApp.ontoolresult = (result) => {
@@ -43,10 +68,13 @@ export default function App() {
           setToolError(extractToolErrorText(result));
           return;
         }
-        if (result.structuredContent) {
-          const payload = result.structuredContent as unknown as BoxofficePayload;
+        if (isBoxofficeViewPayload(result.structuredContent)) {
+          const payload = result.structuredContent;
           setData(payload);
           setToolError(null);
+          setExportOpen(false);
+          setExportError(null);
+          setExportResult(null);
           if (payload.view === "weekly" && payload.movies.length > 0) {
             setLastMovies(payload.movies);
           }
@@ -61,19 +89,41 @@ export default function App() {
 
   useHostStyles(app, app?.getHostContext());
 
+  const refreshExportConfig = useCallback(async () => {
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({ name: "get_export_config", arguments: {} });
+      if (!res.isError && res.structuredContent) {
+        const sc = res.structuredContent as Record<string, unknown>;
+        if (sc.kind === "export_config") {
+          setExportConfig(sc as unknown as ExportConfigPayload);
+        }
+      }
+    } catch {
+      // Ignore if host/server does not expose export config
+    }
+  }, [app]);
+
+  useEffect(() => {
+    void refreshExportConfig();
+  }, [refreshExportConfig]);
+
   const callTool = async (name: string, args: Record<string, unknown>) => {
     if (!app) return;
     setLoading(true);
     setToolError(null);
+    setExportOpen(false);
+    setExportError(null);
     try {
       const res = await app.callServerTool({ name, arguments: args });
       if (res.isError) {
         setToolError(extractToolErrorText(res));
         return;
       }
-      if (res.structuredContent) {
-        const payload = res.structuredContent as unknown as BoxofficePayload;
+      if (isBoxofficeViewPayload(res.structuredContent)) {
+        const payload = res.structuredContent;
         setData(payload);
+        setExportResult(null);
         if (payload.view === "weekly" && payload.movies.length > 0) {
           setLastMovies(payload.movies);
         }
@@ -84,6 +134,83 @@ export default function App() {
       setLoading(false);
     }
   };
+
+  const handleToggleExportDrawer = () => {
+    if (exportOpen) {
+      setExportOpen(false);
+      return;
+    }
+    const builder = exportBuilderRef.current;
+    if (!builder) return;
+    const draft = builder();
+    setExportDraft(draft);
+    setSheetNameInput(draft.sheetName || draft.title);
+    setIncludeChartInput(Boolean(draft.chart && draft.chart.kind !== "NONE"));
+    setExportError(null);
+    setExportOpen(true);
+    void refreshExportConfig();
+  };
+
+  const handleExportToSheet = async () => {
+    if (!app || !exportDraft || exporting) return;
+    setExporting(true);
+    setExportError(null);
+    try {
+      const res = await app.callServerTool({
+        name: "export_to_google_sheet",
+        arguments: {
+          ...exportDraft,
+          sheetName: sheetNameInput.trim() || exportDraft.sheetName || exportDraft.title,
+          spreadsheetId: spreadsheetIdInput.trim() || undefined,
+          includeChart: includeChartInput,
+        },
+      });
+      if (res.isError) {
+        setExportError(extractToolErrorText(res));
+        return;
+      }
+      const sc = res.structuredContent as Record<string, unknown> | undefined;
+      if (sc && sc.kind === "sheet_export_result") {
+        setExportResult(sc as unknown as SheetExportResult);
+        setExportOpen(false);
+      } else {
+        setExportError("저장 결과를 확인할 수 없습니다.");
+      }
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : "Google Sheets 저장 중 오류가 발생했습니다.");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleOpenSheetUrl = async (url: string) => {
+    const canHostOpen = Boolean(app?.getHostCapabilities()?.openLinks);
+    if (app && canHostOpen) {
+      try {
+        await app.openLink({ url });
+        return;
+      } catch {
+        // Fallback to window.open below
+      }
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  const searchMovies = useCallback(
+    async (query: string): Promise<MovieSearchCandidate[]> => {
+      if (!app) return [];
+      const res = await app.callServerTool({
+        name: "search_movies",
+        arguments: { query, limit: 12 },
+      });
+      if (res.isError || !res.structuredContent) {
+        return [];
+      }
+      const payload = res.structuredContent as unknown as MovieSearchPayload;
+      return Array.isArray(payload.candidates) ? payload.candidates : [];
+    },
+    [app]
+  );
 
   if (error) {
     return (
@@ -99,26 +226,192 @@ export default function App() {
     <div className="dashboard">
       <header className="header">
         <div className="title-block">
-          <h1>한국 일일 박스오피스 대시보드 (2024~2025)</h1>
-          <p>Gemini Enterprise · BigQuery MCP App</p>
+          <h1>한국 박스오피스 인사이트 대시보드 (2010~2025)</h1>
+          <p>Gemini Enterprise · BigQuery 16개년 장기 트렌드 MCP App</p>
         </div>
-        {loading && <span className="status-loading">BigQuery 조회 중...</span>}
+        <div className="header-actions">
+          {loading && <span className="status-loading">BigQuery 조회 중...</span>}
+          <button
+            type="button"
+            className="sheet-btn"
+            disabled={!app || !data || loading || exporting}
+            onClick={handleToggleExportDrawer}
+            title="현재 화면의 데이터와 그래프를 Google Sheets로 저장합니다"
+          >
+            {exporting ? "Google Sheets 저장 중..." : "Google Sheets로 저장"}
+          </button>
+        </div>
       </header>
+
+      {exportOpen && exportDraft && (
+        <section className="export-drawer" aria-label="Google Sheets 저장 설정">
+          <div className="export-drawer-head">
+            <div>
+              <strong>Google Sheets로 현재 결과 및 그래프 저장</strong>
+              <div className="export-meta">
+                <span>데이터: {exportDraft.rows.length}행 × {exportDraft.headers.length}열</span>
+                <span className="export-badge">{describeChartKindKo(exportDraft.chart)}</span>
+                {exportConfig?.authMode === "user_oauth" && (
+                  <span className="export-badge">내 Google 계정 (OAuth 연동)</span>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="chip-remove"
+              aria-label="저장 패널 닫기"
+              onClick={() => setExportOpen(false)}
+            >
+              ×
+            </button>
+          </div>
+
+          <div className="export-grid">
+            <label className="export-field">
+              <span>시트 탭 이름</span>
+              <input
+                type="text"
+                className="movie-input"
+                value={sheetNameInput}
+                onChange={(e) => setSheetNameInput(e.target.value)}
+                placeholder="예: 연간결산_규모"
+                disabled={exporting}
+              />
+            </label>
+
+            <label className="export-field">
+              <span>대상 스프레드시트 URL 또는 ID (선택)</span>
+              <input
+                type="text"
+                className="movie-input"
+                value={spreadsheetIdInput}
+                onChange={(e) => setSpreadsheetIdInput(e.target.value)}
+                placeholder={
+                  exportConfig?.authMode === "user_oauth"
+                    ? "미입력 시 내 Google Drive에 새 스프레드시트 생성 (기존 시트 URL 입력 시 새 탭 추가)"
+                    : exportConfig?.hasDefaultSpreadsheet
+                      ? `미입력 시 기본 시트(${exportConfig.defaultSpreadsheetHint})에 새 탭 추가`
+                      : "미입력 시 새 스프레드시트 생성 (기존 시트 URL 입력 시 새 탭 추가)"
+                }
+                disabled={exporting}
+              />
+            </label>
+          </div>
+
+          <div className="export-footer">
+            <label className="export-checkbox">
+              <input
+                type="checkbox"
+                checked={includeChartInput}
+                disabled={exporting || !exportDraft.chart || exportDraft.chart.kind === "NONE"}
+                onChange={(e) => setIncludeChartInput(e.target.checked)}
+              />
+              <span>화면 그래프를 Google Sheets 차트로 함께 구현</span>
+            </label>
+
+            <div className="export-actions">
+              <button
+                type="button"
+                className="tab-btn"
+                disabled={exporting}
+                onClick={() => setExportOpen(false)}
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={exporting || exportDraft.rows.length === 0}
+                onClick={handleExportToSheet}
+              >
+                {exporting ? "저장 중..." : "시트에 저장하기"}
+              </button>
+            </div>
+          </div>
+
+          {exportError && (
+            <div className="status-banner status-error" style={{ marginTop: 10, marginBottom: 0 }}>
+              {exportError}
+            </div>
+          )}
+        </section>
+      )}
+
+      {exportResult && (
+        <div className="status-banner status-success">
+          <div className="export-result-row">
+            <div>
+              <strong>Google Sheets 저장 완료!</strong>{" "}
+              <span>
+                탭 <code>{exportResult.sheetTitle}</code> ({exportResult.rowCount}행 ·{" "}
+                {exportResult.chartCreated
+                  ? `${exportResult.chartKind} 차트 포함`
+                  : "표 데이터 저장"}
+                )
+              </span>
+            </div>
+            <div className="export-result-actions">
+              <button
+                type="button"
+                className="sheet-link-btn"
+                onClick={() => handleOpenSheetUrl(exportResult.spreadsheetUrl)}
+              >
+                Google Sheets 열기 ↗
+              </button>
+              <button
+                type="button"
+                className="chip-remove"
+                aria-label="알림 닫기"
+                onClick={() => setExportResult(null)}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <nav className="nav-tabs" aria-label="대시보드 뷰 전환">
         <button
           type="button"
           disabled={!app || loading}
-          className={`tab-btn ${activeView === "monthly" ? "active" : ""}`}
-          onClick={() => callTool("get_monthly_boxoffice", { year: "ALL", metric: "audience" })}
+          className={`tab-btn ${activeView === "yearly" ? "active" : ""}`}
+          onClick={() =>
+            callTool("get_yearly_overview", {
+              startYear: 2010,
+              endYear: 2025,
+              benchmarkYear: 2019,
+            })
+          }
         >
-          월별 추이
+          연간 산업 결산
+        </button>
+        <button
+          type="button"
+          disabled={!app || loading}
+          className={`tab-btn ${activeView === "monthly" ? "active" : ""}`}
+          onClick={() =>
+            callTool("get_monthly_boxoffice", {
+              startYear: 2023,
+              endYear: 2025,
+              compareTarget: "2019",
+              metric: "audience",
+            })
+          }
+        >
+          월별·시즌성 추이
         </button>
         <button
           type="button"
           disabled={!app || loading}
           className={`tab-btn ${activeView === "top20" ? "active" : ""}`}
-          onClick={() => callTool("get_top_movies", { year: "2024", metric: "audience" })}
+          onClick={() =>
+            callTool("get_top_movies", {
+              scope: "ALL",
+              metric: "audience",
+              countryFilter: "ALL",
+            })
+          }
         >
           흥행 Top 20
         </button>
@@ -133,17 +426,21 @@ export default function App() {
             })
           }
         >
-          주간 관객 추이
+          주간·드롭률 추이
         </button>
         <button
           type="button"
           disabled={!app || loading}
           className={`tab-btn ${activeView === "share" ? "active" : ""}`}
           onClick={() =>
-            callTool("get_distributor_share", { year: "2024", groupBy: "distributor" })
+            callTool("get_distributor_share", {
+              mode: "snapshot",
+              scope: "2024",
+              groupBy: "distributor",
+            })
           }
         >
-          배급사·장르 점유율
+          배급·장르 생태계
         </button>
         <button
           type="button"
@@ -151,7 +448,7 @@ export default function App() {
           className={`tab-btn ${activeView === "custom" ? "active" : ""}`}
           onClick={() => callTool("analyze_custom_boxoffice", CUSTOM_PRESETS[0].args)}
         >
-          자유 분석 (맞춤 차트)
+          자유 분석 (10~25)
         </button>
       </nav>
 
@@ -162,17 +459,48 @@ export default function App() {
           <div className="empty-state">
             {loading
               ? "박스오피스 데이터를 불러오는 중입니다..."
-              : "상단 탭을 선택하거나 프롬프트로 박스오피스 데이터를 조회해 주세요."}
+              : "상단 탭을 선택하거나 프롬프트로 2010~2025 박스오피스 데이터를 조회해 주세요."}
           </div>
         </div>
       ) : (
         <>
+          {data.view === "yearly" && (
+            <YearlyOverviewChart
+              data={data}
+              loading={loading}
+              exportBuilderRef={exportBuilderRef}
+              onChangeParams={(startYear, endYear, benchmarkYear) =>
+                callTool("get_yearly_overview", { startYear, endYear, benchmarkYear })
+              }
+              onDrilldownYear={(year) =>
+                callTool("get_top_movies", {
+                  scope: String(year),
+                  metric: "audience",
+                  countryFilter: "ALL",
+                })
+              }
+            />
+          )}
+
           {data.view === "monthly" && (
             <MonthlyChart
               data={data}
               loading={loading}
-              onChangeYear={(year: MonthlyYearOption, metric: MonthlyMetricOption) =>
-                callTool("get_monthly_boxoffice", { year, metric })
+              exportBuilderRef={exportBuilderRef}
+              onChangeParams={(
+                startYear: number,
+                endYear: number,
+                compareTarget: string,
+                metric: MonthlyMetricOption,
+                displayMode: MonthlyDisplayMode
+              ) =>
+                callTool("get_monthly_boxoffice", {
+                  startYear,
+                  endYear,
+                  compareTarget,
+                  metric,
+                  displayMode,
+                })
               }
             />
           )}
@@ -181,12 +509,15 @@ export default function App() {
             <TopMoviesChart
               data={data}
               loading={loading}
-              onChangeParams={(year: YearOption, metric: TopMetricOption) =>
-                callTool("get_top_movies", { year, metric })
-              }
-              onSelectMovie={(movieName: string) =>
+              exportBuilderRef={exportBuilderRef}
+              onChangeParams={(
+                scope: string,
+                metric: TopMetricOption,
+                countryFilter: CountryFilterOption
+              ) => callTool("get_top_movies", { scope, metric, countryFilter })}
+              onSelectMovie={(movieToken: string) =>
                 callTool("get_weekly_movie_trend", {
-                  movies: [movieName],
+                  movies: [movieToken],
                   alignMode: "release_week",
                 })
               }
@@ -197,9 +528,11 @@ export default function App() {
             <WeeklyTrendChart
               data={data}
               loading={loading}
+              exportBuilderRef={exportBuilderRef}
               onUpdateQuery={(movies: string[], alignMode: AlignModeOption) =>
                 callTool("get_weekly_movie_trend", { movies, alignMode })
               }
+              onSearchMovies={searchMovies}
             />
           )}
 
@@ -207,9 +540,14 @@ export default function App() {
             <DistributorShareChart
               data={data}
               loading={loading}
-              onChangeParams={(year: YearOption, groupBy: ShareGroupByOption) =>
-                callTool("get_distributor_share", { year, groupBy })
-              }
+              exportBuilderRef={exportBuilderRef}
+              onChangeParams={(params: {
+                mode: ShareViewMode;
+                scope: string;
+                startYear: number;
+                endYear: number;
+                groupBy: ShareGroupByOption;
+              }) => callTool("get_distributor_share", params)}
             />
           )}
 
@@ -217,6 +555,7 @@ export default function App() {
             <CustomChart
               data={data}
               loading={loading}
+              exportBuilderRef={exportBuilderRef}
               onRunPreset={(args: CustomPreset["args"]) =>
                 callTool("analyze_custom_boxoffice", args)
               }
