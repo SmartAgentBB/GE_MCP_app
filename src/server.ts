@@ -21,11 +21,9 @@ import {
   sheetExportInputZodShape,
 } from "./sheets.js";
 import {
-  ERA_PRESETS,
-  MAX_YEAR,
-  MIN_YEAR,
   type CustomAnalysisPayload,
   type CustomSeriesSpec,
+  type DataRangePayload,
   type DistributorSharePayload,
   type DistributorShareRow,
   type DistributorTrendRow,
@@ -43,11 +41,20 @@ import {
   type YearlyOverviewPayload,
   type YearlyOverviewRow,
 } from "./types.js";
+import {
+  clampYear,
+  extractRequestedYearsFromScope,
+  getCachedYearRange,
+  resolveScopeDateRange,
+  resolveTableYearRange,
+} from "./yearRange.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_RESOURCE_URI = "ui://boxoffice/dashboard";
 const TABLE_ID_PATTERN = /^[a-zA-Z0-9_-]+\.[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$/;
 const MAX_BYTES_BILLED = "3000000000";
+const YEAR_INPUT_MIN = 1900;
+const YEAR_INPUT_MAX = 2100;
 
 const READ_ONLY_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -115,44 +122,6 @@ function toStringOrNull(value: unknown): string | null {
     return inner === null || inner === undefined ? null : String(inner);
   }
   return String(value);
-}
-
-function clampYear(value: number, fallback: number): number {
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(MIN_YEAR, Math.min(MAX_YEAR, Math.trunc(value)));
-}
-
-function resolveScopeDateRange(rawScope?: string): {
-  scope: string;
-  startYear: number;
-  endYear: number;
-  label: string;
-} {
-  const normalized = (rawScope ?? "2024").trim().toUpperCase();
-  const preset = ERA_PRESETS.find((p) => p.id === normalized);
-  if (preset) {
-    return {
-      scope: preset.id,
-      startYear: preset.startYear,
-      endYear: preset.endYear,
-      label: preset.label,
-    };
-  }
-  const parsed = Number(normalized);
-  if (Number.isInteger(parsed) && parsed >= MIN_YEAR && parsed <= MAX_YEAR) {
-    return {
-      scope: String(parsed),
-      startYear: parsed,
-      endYear: parsed,
-      label: `${parsed}년`,
-    };
-  }
-  return {
-    scope: "2024",
-    startYear: 2024,
-    endYear: 2024,
-    label: "2024년",
-  };
 }
 
 function getGroupColumnSql(groupBy: ShareGroupByOption): string {
@@ -607,7 +576,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     "박스오피스 인사이트 대시보드 UI",
     UI_RESOURCE_URI,
     {
-      description: "2010~2025 한국 일일 박스오피스 장기 트렌드·저널리즘 인사이트 대시보드",
+      description: "한국 일일 박스오피스 장기 트렌드·저널리즘 인사이트 대시보드 (BigQuery 테이블 연도 범위 자동 감지)",
       mimeType: RESOURCE_MIME_TYPE,
     },
     async () => {
@@ -631,28 +600,28 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "연간 영화산업 결산 및 구조 변화 조회",
       description:
-        "2010~2025년 연도별 총관객수, 매출액, 평균 티켓가(객단가), 국적별 점유율, 흥행 체급별(1000만+/500~1000만/100~500만 중박/100만 미만) 양극화, Top 10 집중도 및 기준연도(기본 2019 정점) 대비 회복률을 집계합니다.",
+        "BigQuery 테이블에 적재된 전체 연도 범위를 자동 감지하여 연도별 총관객수, 매출액, 평균 티켓가(객단가), 국적별 점유율, 흥행 체급별(1000만+/500~1000만/100~500만 중박/100만 미만) 양극화, Top 10 집중도 및 기준연도(기본 2019 정점) 대비 회복률을 집계합니다.",
       inputSchema: {
         startYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
-          .default(MIN_YEAR)
-          .describe("조회 시작 연도 (2010~2025, 기본 2010)"),
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
+          .optional()
+          .describe("조회 시작 연도 (미지정 시 테이블 내 최초 연도 자동 적용)"),
         endYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
-          .default(MAX_YEAR)
-          .describe("조회 종료 연도 (2010~2025, 기본 2025)"),
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
+          .optional()
+          .describe("조회 종료 연도 (미지정 시 테이블 내 최신 연도 자동 적용)"),
         benchmarkYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
-          .default(2019)
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
+          .optional()
           .describe("회복률 비교 기준 연도 (기본 2019년 팬데믹 직전 정점)"),
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
@@ -669,9 +638,18 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     async ({ startYear, endYear, benchmarkYear }) => {
       const tableId = getTableId();
       const bigquery = getBigQueryClient(tableId);
-      const sYr = Math.min(clampYear(startYear, MIN_YEAR), clampYear(endYear, MAX_YEAR));
-      const eYr = Math.max(clampYear(startYear, MIN_YEAR), clampYear(endYear, MAX_YEAR));
-      const bmYr = clampYear(benchmarkYear, 2019);
+      const requestedYears = [startYear, endYear, benchmarkYear].filter(
+        (v): v is number => v !== undefined
+      );
+      const dataRange = await resolveTableYearRange(bigquery, tableId, {
+        requestedYears,
+        maxBytesBilled: MAX_BYTES_BILLED,
+      });
+      const resolvedStart = clampYear(startYear ?? dataRange.minYear, dataRange.minYear, dataRange);
+      const resolvedEnd = clampYear(endYear ?? dataRange.maxYear, dataRange.maxYear, dataRange);
+      const sYr = Math.min(resolvedStart, resolvedEnd);
+      const eYr = Math.max(resolvedStart, resolvedEnd);
+      const bmYr = clampYear(benchmarkYear ?? 2019, dataRange.minYear, dataRange);
       const scanStartYear = Math.min(sYr, bmYr);
       const scanEndYear = Math.max(eYr, bmYr);
 
@@ -776,6 +754,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         benchmarkYear: bmYr,
         rows,
         benchmarkRow,
+        dataRange,
       };
 
       return {
@@ -792,30 +771,30 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "월별·시즌성 박스오피스 추이 조회",
       description:
-        "2010~2025년 중 지정 연도 범위의 연·월별 총관객수, 총매출액, 상영 영화 수, 평균 티켓가(객단가), 한국/외국 영화 비중 및 비교 대상(2019년 정점, 황금기 13~19 평균, 전년도 등) 동월 비교 데이터를 집계합니다.",
+        "테이블에 적재된 연도 범위(자동 감지) 중 지정 구간의 연·월별 총관객수, 총매출액, 상영 영화 수, 평균 티켓가(객단가), 한국/외국 영화 비중 및 비교 대상(2019년 정점, 황금기 13~19 평균, 전년도 등) 동월 비교 데이터를 집계합니다.",
       inputSchema: {
         startYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
           .optional()
-          .describe("조회 시작 연도 (2010~2025)"),
+          .describe("조회 시작 연도 (미지정 시 최근 3개년 자동 적용)"),
         endYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
           .optional()
-          .describe("조회 종료 연도 (2010~2025)"),
+          .describe("조회 종료 연도 (미지정 시 테이블 내 최신 연도 자동 적용)"),
         year: z
           .string()
           .optional()
-          .describe("단일 연도(2010~2025) 또는 ALL/GOLDEN/PANDEMIC/ENDEMIC (startYear/endYear 미지정 시 사용)"),
+          .describe("단일 연도(예: '2026') 또는 ALL/GOLDEN/PANDEMIC/ENDEMIC/RECENT5 (startYear/endYear 미지정 시 사용)"),
         compareTarget: z
           .string()
           .default("2019")
-          .describe("동월 비교 대상 ('2019', 'GOLDEN_AVG', 'PREV_YEAR', 또는 '2010'~'2025')"),
+          .describe("동월 비교 대상 ('2019', 'GOLDEN_AVG', 'PREV_YEAR', 또는 연도 문자열 예: '2025')"),
         metric: z
           .enum(["audience", "sales", "movie_count", "atp"])
           .default("audience")
@@ -832,18 +811,35 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
       const tableId = getTableId();
       const bigquery = getBigQueryClient(tableId);
 
-      let sYr = 2023;
-      let eYr = 2025;
+      const cmpTrimmed = (compareTarget || "2019").trim();
+      const cmpNumeric = Number(cmpTrimmed);
+      const requestedYears = [
+        ...(startYear !== undefined ? [startYear] : []),
+        ...(endYear !== undefined ? [endYear] : []),
+        ...extractRequestedYearsFromScope(year),
+        ...(Number.isInteger(cmpNumeric) ? [cmpNumeric] : []),
+      ];
+      const dataRange = await resolveTableYearRange(bigquery, tableId, {
+        requestedYears,
+        maxBytesBilled: MAX_BYTES_BILLED,
+      });
+
+      const defaultEnd = dataRange.maxYear;
+      const defaultStart = Math.max(dataRange.minYear, defaultEnd - 2);
+      let sYr = defaultStart;
+      let eYr = defaultEnd;
       if (startYear !== undefined || endYear !== undefined) {
-        sYr = Math.min(clampYear(startYear ?? 2023, 2023), clampYear(endYear ?? MAX_YEAR, MAX_YEAR));
-        eYr = Math.max(clampYear(startYear ?? 2023, 2023), clampYear(endYear ?? MAX_YEAR, MAX_YEAR));
+        const clampedStart = clampYear(startYear ?? defaultStart, defaultStart, dataRange);
+        const clampedEnd = clampYear(endYear ?? defaultEnd, defaultEnd, dataRange);
+        sYr = Math.min(clampedStart, clampedEnd);
+        eYr = Math.max(clampedStart, clampedEnd);
       } else if (year) {
-        const resolved = resolveScopeDateRange(year);
+        const resolved = resolveScopeDateRange(year, dataRange);
         sYr = resolved.startYear;
         eYr = resolved.endYear;
       } else if (displayMode === "heatmap") {
-        sYr = MIN_YEAR;
-        eYr = MAX_YEAR;
+        sYr = dataRange.minYear;
+        eYr = dataRange.maxYear;
       }
 
       const mainQuery = `
@@ -915,8 +911,8 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
       } else {
         const cmpYear =
           cmpNormalized === "PREV_YEAR"
-            ? Math.max(MIN_YEAR, eYr - 1)
-            : clampYear(Number(cmpNormalized), 2019);
+            ? Math.max(dataRange.minYear, eYr - 1)
+            : clampYear(Number(cmpNormalized), Math.min(2019, dataRange.maxYear), dataRange);
         const existingCmpRows = rows.filter((r) => r.year === cmpYear);
         if (existingCmpRows.length > 0) {
           compareRows = existingCmpRows.map((r) => ({
@@ -964,11 +960,15 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         view: "monthly",
         startYear: sYr,
         endYear: eYr,
-        compareTarget: cmpNormalized === "GOLDEN_AVG" || cmpNormalized === "PREV_YEAR" ? cmpNormalized : String(clampYear(Number(cmpNormalized), 2019)),
+        compareTarget:
+          cmpNormalized === "GOLDEN_AVG" || cmpNormalized === "PREV_YEAR"
+            ? cmpNormalized
+            : String(clampYear(Number(cmpNormalized), Math.min(2019, dataRange.maxYear), dataRange)),
         metric,
         displayMode,
         rows,
         compareRows,
+        dataRange,
       };
 
       return {
@@ -990,12 +990,12 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "흥행 영화 Top 20 조회 (연도·시대·국적별)",
       description:
-        "특정 연도(2010~2025) 또는 시대 범위(ALL: 역대 전체, GOLDEN: 2013~2019, PANDEMIC: 2020~2022, ENDEMIC: 2023~2025)의 관객수/매출액 상위 20개 영화와 Top 10 독식률, 100만 돌파 편수, 최대 스크린수·회당 관객수를 조회합니다.",
+        "특정 연도(테이블 내 전체 연도 자동 지원) 또는 시대 범위(ALL: 역대 전체, GOLDEN: 2013~2019, PANDEMIC: 2020~2022, ENDEMIC: 2023~최신연도, RECENT5: 최근 5년)의 관객수/매출액 상위 20개 영화와 Top 10 독식률, 100만 돌파 편수, 최대 스크린수·회당 관객수를 조회합니다.",
       inputSchema: {
         scope: z
           .string()
-          .default("2024")
-          .describe("조회 범위 ('2010'~'2025', 'ALL', 'GOLDEN', 'PANDEMIC', 'ENDEMIC', 'RECENT5')"),
+          .optional()
+          .describe("조회 범위 (단일 연도 예: '2026', 구간 '2024-2026', 또는 'ALL', 'GOLDEN', 'PANDEMIC', 'ENDEMIC', 'RECENT5'. 미지정 시 최신 연도)"),
         year: z
           .string()
           .optional()
@@ -1015,7 +1015,12 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     async ({ scope, year, metric, countryFilter }) => {
       const tableId = getTableId();
       const bigquery = getBigQueryClient(tableId);
-      const resolved = resolveScopeDateRange(year ?? scope);
+      const rawScope = year ?? scope;
+      const dataRange = await resolveTableYearRange(bigquery, tableId, {
+        requestedYears: extractRequestedYearsFromScope(rawScope),
+        maxBytesBilled: MAX_BYTES_BILLED,
+      });
+      const resolved = resolveScopeDateRange(rawScope, dataRange);
       const orderColumn = metric === "audience" ? "year_audience" : "year_sales";
       const countryCond =
         countryFilter === "KOREAN"
@@ -1173,6 +1178,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         over1mCount,
         over10mCount,
         rows,
+        dataRange,
       };
 
       return {
@@ -1189,7 +1195,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "영화 제목 검색",
       description:
-        "2010~2025년 박스오피스 테이블에서 제목 부분 일치 검색을 수행해 후보 영화 목록(동명 영화 구분용 개봉연도 토큰 포함)을 반환합니다.",
+        "박스오피스 테이블 전체 기간에서 제목 부분 일치 검색을 수행해 후보 영화 목록(동명 영화 구분용 개봉연도 토큰 포함)을 반환합니다.",
       inputSchema: {
         query: z.string().trim().min(1).describe("검색할 영화 제목 키워드"),
         limit: z.coerce.number().int().min(1).max(30).default(12).describe("최대 반환 개수"),
@@ -1270,7 +1276,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "영화별 주간 관객수 추이 및 드롭률 비교",
       description:
-        "최대 5개 영화(2010~2025 전체 기간)의 주간 관객수·누적관객·상영횟수 추이를 개봉 N주차(release_week, 7일 단위 1~12주차) 또는 달력 주차(calendar) 기준으로 비교하고 개봉 2주차 드롭률과 역주행 여부를 계산합니다.",
+        "최대 5개 영화(테이블 전체 기간)의 주간 관객수·누적관객·상영횟수 추이를 개봉 N주차(release_week, 7일 단위 1~12주차) 또는 달력 주차(calendar) 기준으로 비교하고 개봉 2주차 드롭률과 역주행 여부를 계산합니다.",
       inputSchema: {
         movies: z
           .array(z.string().trim().min(1))
@@ -1442,7 +1448,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
             ORDER BY week_key ASC, movie_name ASC
           `;
 
-      const [[rawSummaryRows], [rawTrendRows]] = await Promise.all([
+      const [[rawSummaryRows], [rawTrendRows], dataRange] = await Promise.all([
         bigquery.query({
           query: summaryQuery,
           params: { movies: uniqueMovies },
@@ -1453,6 +1459,9 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
           params: { movies: uniqueMovies },
           maximumBytesBilled: MAX_BYTES_BILLED,
         }),
+        resolveTableYearRange(bigquery, tableId, {
+          maxBytesBilled: MAX_BYTES_BILLED,
+        }).catch(() => undefined),
       ]);
 
       const rows: WeeklyTrendRow[] = (rawTrendRows as Record<string, unknown>[]).map((r) => ({
@@ -1528,6 +1537,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         alignMode,
         rows,
         summaries,
+        dataRange,
       };
 
       return {
@@ -1549,7 +1559,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "배급사·장르·국적·등급별 점유율 및 장기 추이 조회",
       description:
-        "특정 연도 또는 기간의 배급사·장르·대표국적·관람등급별 관객/매출/상영 점유율과 효율 격차(관객점유율-상영점유율), 회당 관객수, 또는 2010~2025년 다년도 점유율 지각변동을 집계합니다.",
+        "특정 연도 또는 기간의 배급사·장르·대표국적·관람등급별 관객/매출/상영 점유율과 효율 격차(관객점유율-상영점유율), 회당 관객수, 또는 테이블 내 전체 연도(자동 감지) 다년도 점유율 지각변동을 집계합니다.",
       inputSchema: {
         mode: z
           .enum(["snapshot", "trend"])
@@ -1557,8 +1567,8 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
           .describe("조회 모드 (snapshot: 단일 기간 도넛·상세표, trend: 다년도 점유율 시계열 추이)"),
         scope: z
           .string()
-          .default("2024")
-          .describe("스냅샷 모드 조회 범위 ('2010'~'2025', 'ALL', 'GOLDEN', 'PANDEMIC', 'ENDEMIC')"),
+          .optional()
+          .describe("스냅샷 모드 조회 범위 (단일 연도 예: '2026', 구간 '2024-2026', 또는 'ALL', 'GOLDEN', 'PANDEMIC', 'ENDEMIC', 'RECENT5'. 미지정 시 최신 연도)"),
         year: z
           .string()
           .optional()
@@ -1566,17 +1576,17 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         startYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
-          .default(MIN_YEAR)
-          .describe("추이 모드 시작 연도 (기본 2010)"),
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
+          .optional()
+          .describe("추이 모드 시작 연도 (미지정 시 테이블 내 최초 연도)"),
         endYear: z.coerce
           .number()
           .int()
-          .min(MIN_YEAR)
-          .max(MAX_YEAR)
-          .default(MAX_YEAR)
-          .describe("추이 모드 종료 연도 (기본 2025)"),
+          .min(YEAR_INPUT_MIN)
+          .max(YEAR_INPUT_MAX)
+          .optional()
+          .describe("추이 모드 종료 연도 (미지정 시 테이블 내 최신 연도)"),
         groupBy: z
           .enum(["distributor", "genre", "country", "rating"])
           .default("distributor")
@@ -1597,9 +1607,22 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
       };
       const label = labelMap[groupBy];
 
-      const resolved = resolveScopeDateRange(year ?? scope);
-      const trendStart = Math.min(clampYear(startYear, MIN_YEAR), clampYear(endYear, MAX_YEAR));
-      const trendEnd = Math.max(clampYear(startYear, MIN_YEAR), clampYear(endYear, MAX_YEAR));
+      const rawScope = year ?? scope;
+      const requestedYears = [
+        ...(startYear !== undefined ? [startYear] : []),
+        ...(endYear !== undefined ? [endYear] : []),
+        ...extractRequestedYearsFromScope(rawScope),
+      ];
+      const dataRange = await resolveTableYearRange(bigquery, tableId, {
+        requestedYears,
+        maxBytesBilled: MAX_BYTES_BILLED,
+      });
+
+      const resolved = resolveScopeDateRange(rawScope, dataRange);
+      const clampedStart = clampYear(startYear ?? dataRange.minYear, dataRange.minYear, dataRange);
+      const clampedEnd = clampYear(endYear ?? dataRange.maxYear, dataRange.maxYear, dataRange);
+      const trendStart = Math.min(clampedStart, clampedEnd);
+      const trendEnd = Math.max(clampedStart, clampedEnd);
       const qStartYear = mode === "trend" ? trendStart : resolved.startYear;
       const qEndYear = mode === "trend" ? trendEnd : resolved.endYear;
 
@@ -1786,6 +1809,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         rows,
         trendSeries,
         trendRows,
+        dataRange,
       };
 
       return {
@@ -1802,9 +1826,9 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     {
       title: "맞춤 박스오피스 자유 분석 및 시각화",
       description: [
-        "2010~2025년(16개년) 박스오피스 데이터를 대상으로 정형 메뉴에 없는 다양한 질문(상영 영화 수 추이, 관람등급별 비교, 요일별 패턴, 감독/배우별 흥행, 스크린수 효율, 객단가 변화 등)을 읽기 전용 BigQuery SQL로 집계하고 즉시 차트로 렌더링합니다.",
+        "테이블에 적재된 전체 연도 범위의 박스오피스 데이터를 대상으로 정형 메뉴에 없는 다양한 질문(상영 영화 수 추이, 관람등급별 비교, 요일별 패턴, 감독/배우별 흥행, 스크린수 효율, 객단가 변화 등)을 읽기 전용 BigQuery SQL로 집계하고 즉시 차트로 렌더링합니다.",
         "규칙: (1) SELECT 또는 WITH로 시작하는 단일 쿼리만 작성하세요. (2) FROM 절에는 반드시 `{{TABLE}}` 플레이스홀더를 사용하세요. (3) 한글 컬럼명은 반드시 백틱(`)으로 감싸세요. (4) 집계 결과를 최대 200행 이하로 LIMIT하세요. (5) GROUP BY 집계 후 윈도우 함수(ROW_NUMBER, RANK, SUM OVER 등)로 순위·비율을 구할 때는 반드시 다중 CTE(`WITH step1 AS (... GROUP BY ...), step2 AS (... ROW_NUMBER() OVER (...) FROM step1) SELECT ... FROM step2`)로 단계를 분리하고, GROUP BY하지 않은 원본 컬럼(`날짜` 등)을 윈도우 함수에서 직접 참조하지 마세요.",
-        "사용 가능 컬럼(24개): `날짜`(DATE, 2010~2025), `순위`(INT), `영화명`(STRING), `개봉일`(DATE), `매출액`(INT), `매출액점유율`(FLOAT), `매출액증감_전일대비`(INT), `매출액증감율_전일대비`(FLOAT), `누적매출액`(FLOAT), `관객수`(INT), `관객수증감_전일대비`(INT), `관객수증감율_전일대비`(FLOAT), `누적관객수`(INT), `스크린수`(INT), `상영횟수`(INT), `대표국적`(STRING), `국적`(STRING), `제작사`(STRING), `배급사`(STRING), `등급`(STRING), `장르`(STRING), `감독`(STRING), `배우`(STRING).",
+        "사용 가능 컬럼(24개): `날짜`(DATE, 테이블 내 적재된 전체 연도), `순위`(INT), `영화명`(STRING), `개봉일`(DATE), `매출액`(INT), `매출액점유율`(FLOAT), `매출액증감_전일대비`(INT), `매출액증감율_전일대비`(FLOAT), `누적매출액`(FLOAT), `관객수`(INT), `관객수증감_전일대비`(INT), `관객수증감율_전일대비`(FLOAT), `누적관객수`(INT), `스크린수`(INT), `상영횟수`(INT), `대표국적`(STRING), `국적`(STRING), `제작사`(STRING), `배급사`(STRING), `등급`(STRING), `장르`(STRING), `감독`(STRING), `배우`(STRING).",
       ].join(" "),
       inputSchema: {
         title: z.string().min(1).describe("차트 제목"),
@@ -1847,10 +1871,15 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
         const bigquery = getBigQueryClient(tableId);
         const preparedSql = validateAndPrepareCustomSql(sql, tableId);
 
-        const [rawRows] = await bigquery.query({
-          query: preparedSql,
-          maximumBytesBilled: MAX_BYTES_BILLED,
-        });
+        const [[rawRows], dataRange] = await Promise.all([
+          bigquery.query({
+            query: preparedSql,
+            maximumBytesBilled: MAX_BYTES_BILLED,
+          }),
+          resolveTableYearRange(bigquery, tableId, {
+            maxBytesBilled: MAX_BYTES_BILLED,
+          }).catch(() => undefined),
+        ]);
 
         const numericKeys = new Set(series.map((s) => s.key));
         const sliced = (rawRows as Record<string, unknown>[]).slice(0, 200);
@@ -1878,6 +1907,7 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
           xKey,
           series: typedSeries,
           rows,
+          dataRange,
         };
 
         logToolAudit({
@@ -1910,7 +1940,49 @@ function createMcpServer(context?: { userAccessToken?: string }): McpServer {
     }
   );
 
-  // 9. Google Sheets 내보내기 설정 조회 (UI 전용)
+  // 9. 테이블 연도 범위 자동 감지 조회 (UI 전용)
+  registerAppTool(
+    server,
+    "get_data_range",
+    {
+      title: "BigQuery 테이블 연도 범위 조회",
+      description:
+        "BigQuery 박스오피스 테이블의 데이터 변경 여부를 감지하고 현재 조회 가능한 최소/최대 연도 범위를 반환합니다.",
+      inputSchema: {
+        forceRefresh: z.boolean().optional().describe("캐시를 무시하고 즉시 BigQuery에서 최신 연도 범위를 다시 확인"),
+      },
+      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+      _meta: {
+        ui: {
+          resourceUri: UI_RESOURCE_URI,
+          visibility: ["app"],
+        },
+      },
+    },
+    async ({ forceRefresh }) => {
+      const tableId = getTableId();
+      const bigquery = getBigQueryClient(tableId);
+      const dataRange = await resolveTableYearRange(bigquery, tableId, {
+        forceRefresh: Boolean(forceRefresh),
+        maxBytesBilled: MAX_BYTES_BILLED,
+      });
+      const payload: DataRangePayload = {
+        kind: "data_range",
+        dataRange,
+      };
+      return {
+        content: [
+          {
+            type: "text",
+            text: `조회 가능한 박스오피스 데이터 범위는 ${dataRange.minYear}~${dataRange.maxYear}년${dataRange.latestDate ? ` (최신 일자: ${dataRange.latestDate})` : ""}입니다.`,
+          },
+        ],
+        structuredContent: payload,
+      };
+    }
+  );
+
+  // 10. Google Sheets 내보내기 설정 조회 (UI 전용)
   registerAppTool(
     server,
     "get_export_config",
@@ -2055,10 +2127,19 @@ async function startServer(): Promise<void> {
   }
 
   app.get("/health", (_req: Request, res: Response) => {
+    let cachedYearRange = null;
+    try {
+      if (process.env.BQ_TABLE_ID) {
+        cachedYearRange = getCachedYearRange(getTableId());
+      }
+    } catch {
+      cachedYearRange = null;
+    }
     res.json({
       status: "ok",
       service: "korea-boxoffice-mcp-app",
       tableConfigured: Boolean(process.env.BQ_TABLE_ID),
+      cachedYearRange,
     });
   });
 

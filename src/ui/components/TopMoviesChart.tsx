@@ -1,11 +1,13 @@
 import { useState, type MutableRefObject } from "react";
 import type { ChartData, ChartOptions } from "chart.js";
 import { Bar } from "react-chartjs-2";
-import type {
-  CountryFilterOption,
-  SheetExportSpec,
-  TopMetricOption,
-  TopMoviesPayload,
+import {
+  DEFAULT_DATA_RANGE,
+  type CountryFilterOption,
+  type DataYearRange,
+  type SheetExportSpec,
+  type TopMetricOption,
+  type TopMoviesPayload,
 } from "../../types";
 import {
   formatAudience,
@@ -19,6 +21,7 @@ import { SingleScopePicker } from "./PeriodControls";
 
 interface TopMoviesChartProps {
   data: TopMoviesPayload;
+  dataRange?: DataYearRange;
   loading: boolean;
   onChangeParams: (
     scope: string,
@@ -31,6 +34,7 @@ interface TopMoviesChartProps {
 
 export function TopMoviesChart({
   data,
+  dataRange = DEFAULT_DATA_RANGE,
   loading,
   onChangeParams,
   onSelectMovie,
@@ -131,6 +135,7 @@ export function TopMoviesChart({
       <div className="toolbar">
         <SingleScopePicker
           scope={data.scope}
+          dataRange={dataRange}
           disabled={loading}
           onChangeScope={(nextScope) =>
             onChangeParams(nextScope, data.metric, data.countryFilter)

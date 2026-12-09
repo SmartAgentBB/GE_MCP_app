@@ -2,9 +2,8 @@ import { useEffect, useState, type MutableRefObject } from "react";
 import type { ChartData, ChartOptions } from "chart.js";
 import { Chart } from "react-chartjs-2";
 import {
-  ALL_YEARS,
-  MAX_YEAR,
-  MIN_YEAR,
+  DEFAULT_DATA_RANGE,
+  type DataYearRange,
   type MonthlyBoxofficePayload,
   type MonthlyBoxofficeRow,
   type MonthlyDisplayMode,
@@ -34,6 +33,7 @@ import { EraQuickBar, YearRangePicker } from "./PeriodControls";
 
 interface MonthlyChartProps {
   data: MonthlyBoxofficePayload;
+  dataRange?: DataYearRange;
   loading: boolean;
   onChangeParams: (
     startYear: number,
@@ -84,6 +84,7 @@ function formatAxisByMetric(value: number, metric: MonthlyMetricOption): string 
 
 export function MonthlyChart({
   data,
+  dataRange = DEFAULT_DATA_RANGE,
   loading,
   onChangeParams,
   exportBuilderRef,
@@ -437,7 +438,7 @@ export function MonthlyChart({
       : null;
   const latestYearPeakShare = yearsDesc[0] ? peakShareByYear.get(yearsDesc[0]) ?? null : null;
 
-  const yearsDescAll = [...ALL_YEARS].reverse();
+  const yearsDescAll = [...dataRange.years].reverse();
 
   return (
     <div>
@@ -445,6 +446,7 @@ export function MonthlyChart({
         <EraQuickBar
           startYear={data.startYear}
           endYear={data.endYear}
+          dataRange={dataRange}
           disabled={loading}
           onSelectRange={(s, e) =>
             onChangeParams(s, e, data.compareTarget, metric, displayMode)
@@ -454,6 +456,7 @@ export function MonthlyChart({
         <YearRangePicker
           startYear={data.startYear}
           endYear={data.endYear}
+          dataRange={dataRange}
           disabled={loading}
           onChangeRange={(s, e) =>
             onChangeParams(s, e, data.compareTarget, metric, displayMode)
@@ -509,8 +512,14 @@ export function MonthlyChart({
             className={`seg-btn ${displayMode === "heatmap" ? "active" : ""}`}
             onClick={() => {
               setDisplayMode("heatmap");
-              if (data.startYear > MIN_YEAR || data.endYear < MAX_YEAR) {
-                onChangeParams(MIN_YEAR, MAX_YEAR, data.compareTarget, metric, "heatmap");
+              if (data.startYear > dataRange.minYear || data.endYear < dataRange.maxYear) {
+                onChangeParams(
+                  dataRange.minYear,
+                  dataRange.maxYear,
+                  data.compareTarget,
+                  metric,
+                  "heatmap"
+                );
               }
             }}
           >
@@ -563,7 +572,9 @@ export function MonthlyChart({
             >
               <option value="2019">2019년 (팬데믹 전 정점)</option>
               <option value="GOLDEN_AVG">황금기(2013~2019) 월평균</option>
-              <option value="PREV_YEAR">전년도 ({Math.max(MIN_YEAR, data.endYear - 1)}년)</option>
+              <option value="PREV_YEAR">
+                전년도 ({Math.max(dataRange.minYear, data.endYear - 1)}년)
+              </option>
               {yearsDescAll
                 .filter((y) => y !== 2019)
                 .map((y) => (

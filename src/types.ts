@@ -1,9 +1,38 @@
-export const MIN_YEAR = 2010;
-export const MAX_YEAR = 2025;
-export const ALL_YEARS: number[] = Array.from(
-  { length: MAX_YEAR - MIN_YEAR + 1 },
-  (_, idx) => MIN_YEAR + idx
-);
+export const DEFAULT_MIN_YEAR = 2010;
+export const DEFAULT_MAX_YEAR = 2025;
+export const MIN_YEAR = DEFAULT_MIN_YEAR;
+export const MAX_YEAR = DEFAULT_MAX_YEAR;
+
+export interface DataYearRange {
+  minYear: number;
+  maxYear: number;
+  latestDate: string | null;
+  years: number[];
+}
+
+export interface DataRangePayload {
+  kind: "data_range";
+  dataRange: DataYearRange;
+  [key: string]: unknown;
+}
+
+export function buildYearsArray(minYear: number, maxYear: number): number[] {
+  if (!Number.isFinite(minYear) || !Number.isFinite(maxYear) || minYear > maxYear) {
+    return [];
+  }
+  const start = Math.trunc(minYear);
+  const end = Math.trunc(maxYear);
+  return Array.from({ length: end - start + 1 }, (_, idx) => start + idx);
+}
+
+export const DEFAULT_DATA_RANGE: DataYearRange = {
+  minYear: DEFAULT_MIN_YEAR,
+  maxYear: DEFAULT_MAX_YEAR,
+  latestDate: null,
+  years: buildYearsArray(DEFAULT_MIN_YEAR, DEFAULT_MAX_YEAR),
+};
+
+export const ALL_YEARS: number[] = DEFAULT_DATA_RANGE.years;
 
 export type EraPresetId = "ALL" | "GOLDEN" | "PANDEMIC" | "ENDEMIC" | "RECENT5";
 
@@ -15,13 +44,71 @@ export interface EraPresetMeta {
   endYear: number;
 }
 
-export const ERA_PRESETS: EraPresetMeta[] = [
-  { id: "ALL", label: "전체 (2010~2025)", shortLabel: "전체 10~25", startYear: 2010, endYear: 2025 },
-  { id: "GOLDEN", label: "황금기 (2013~2019)", shortLabel: "황금기 13~19", startYear: 2013, endYear: 2019 },
-  { id: "PANDEMIC", label: "팬데믹 (2020~2022)", shortLabel: "팬데믹 20~22", startYear: 2020, endYear: 2022 },
-  { id: "ENDEMIC", label: "엔데믹 (2023~2025)", shortLabel: "엔데믹 23~25", startYear: 2023, endYear: 2025 },
-  { id: "RECENT5", label: "최근 5년 (2021~2025)", shortLabel: "최근 5년", startYear: 2021, endYear: 2025 },
-];
+function shortYr(year: number): string {
+  return String(year).slice(-2);
+}
+
+export function buildEraPresets(minYear: number, maxYear: number): EraPresetMeta[] {
+  const safeMin = Math.min(Math.trunc(minYear), Math.trunc(maxYear));
+  const safeMax = Math.max(Math.trunc(minYear), Math.trunc(maxYear));
+  const presets: EraPresetMeta[] = [
+    {
+      id: "ALL",
+      label: `전체 (${safeMin}~${safeMax})`,
+      shortLabel: `전체 ${shortYr(safeMin)}~${shortYr(safeMax)}`,
+      startYear: safeMin,
+      endYear: safeMax,
+    },
+  ];
+
+  const goldenStart = Math.max(safeMin, 2013);
+  const goldenEnd = Math.min(safeMax, 2019);
+  if (goldenStart <= goldenEnd) {
+    presets.push({
+      id: "GOLDEN",
+      label: `황금기 (${goldenStart}~${goldenEnd})`,
+      shortLabel: `황금기 ${shortYr(goldenStart)}~${shortYr(goldenEnd)}`,
+      startYear: goldenStart,
+      endYear: goldenEnd,
+    });
+  }
+
+  const pandemicStart = Math.max(safeMin, 2020);
+  const pandemicEnd = Math.min(safeMax, 2022);
+  if (pandemicStart <= pandemicEnd) {
+    presets.push({
+      id: "PANDEMIC",
+      label: `팬데믹 (${pandemicStart}~${pandemicEnd})`,
+      shortLabel: `팬데믹 ${shortYr(pandemicStart)}~${shortYr(pandemicEnd)}`,
+      startYear: pandemicStart,
+      endYear: pandemicEnd,
+    });
+  }
+
+  const endemicStart = Math.max(safeMin, 2023);
+  if (endemicStart <= safeMax) {
+    presets.push({
+      id: "ENDEMIC",
+      label: `엔데믹 (${endemicStart}~${safeMax})`,
+      shortLabel: `엔데믹 ${shortYr(endemicStart)}~${shortYr(safeMax)}`,
+      startYear: endemicStart,
+      endYear: safeMax,
+    });
+  }
+
+  const recent5Start = Math.max(safeMin, safeMax - 4);
+  presets.push({
+    id: "RECENT5",
+    label: `최근 5년 (${recent5Start}~${safeMax})`,
+    shortLabel: "최근 5년",
+    startYear: recent5Start,
+    endYear: safeMax,
+  });
+
+  return presets;
+}
+
+export const ERA_PRESETS: EraPresetMeta[] = buildEraPresets(DEFAULT_MIN_YEAR, DEFAULT_MAX_YEAR);
 
 export type YearScopeOption = string;
 export type MonthlyMetricOption = "audience" | "sales" | "movie_count" | "atp";
@@ -63,6 +150,7 @@ export interface YearlyOverviewPayload {
   benchmarkYear: number;
   rows: YearlyOverviewRow[];
   benchmarkRow: YearlyOverviewRow | null;
+  dataRange?: DataYearRange;
   [key: string]: unknown;
 }
 
@@ -99,6 +187,7 @@ export interface MonthlyBoxofficePayload {
   displayMode?: MonthlyDisplayMode;
   rows: MonthlyBoxofficeRow[];
   compareRows?: MonthlyCompareRow[];
+  dataRange?: DataYearRange;
   [key: string]: unknown;
 }
 
@@ -131,6 +220,7 @@ export interface TopMoviesPayload {
   over1mCount: number;
   over10mCount: number;
   rows: TopMovieRow[];
+  dataRange?: DataYearRange;
   [key: string]: unknown;
 }
 
@@ -165,6 +255,7 @@ export interface WeeklyMovieTrendPayload {
   alignMode: AlignModeOption;
   rows: WeeklyTrendRow[];
   summaries: MovieRunSummary[];
+  dataRange?: DataYearRange;
   [key: string]: unknown;
 }
 
@@ -218,6 +309,7 @@ export interface DistributorSharePayload {
   rows: DistributorShareRow[];
   trendSeries?: string[];
   trendRows?: DistributorTrendRow[];
+  dataRange?: DataYearRange;
   [key: string]: unknown;
 }
 
@@ -245,6 +337,7 @@ export interface CustomAnalysisPayload {
   xKey: string;
   series: CustomSeriesSpec[];
   rows: Record<string, string | number | null>[];
+  dataRange?: DataYearRange;
   [key: string]: unknown;
 }
 

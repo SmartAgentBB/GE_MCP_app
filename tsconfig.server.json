@@ -13,5 +13,5 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "include": ["src/server.ts", "src/preview.ts", "src/sheets.ts", "src/types.ts"]
+  "include": ["src/server.ts", "src/preview.ts", "src/sheets.ts", "src/types.ts", "src/yearRange.ts"]
 }

@@ -1,8 +1,14 @@
-import { ALL_YEARS, ERA_PRESETS, type EraPresetId } from "../../types";
+import {
+  buildEraPresets,
+  DEFAULT_DATA_RANGE,
+  type DataYearRange,
+  type EraPresetId,
+} from "../../types";
 
 interface EraQuickBarProps {
   startYear: number;
   endYear: number;
+  dataRange?: DataYearRange;
   disabled?: boolean;
   onSelectRange: (startYear: number, endYear: number) => void;
 }
@@ -10,12 +16,14 @@ interface EraQuickBarProps {
 export function EraQuickBar({
   startYear,
   endYear,
+  dataRange = DEFAULT_DATA_RANGE,
   disabled,
   onSelectRange,
 }: EraQuickBarProps) {
+  const presets = buildEraPresets(dataRange.minYear, dataRange.maxYear);
   return (
     <div className="btn-group" role="group" aria-label="시대 빠른 선택">
-      {ERA_PRESETS.map((preset) => {
+      {presets.map((preset) => {
         const active = startYear === preset.startYear && endYear === preset.endYear;
         return (
           <button
@@ -37,6 +45,7 @@ export function EraQuickBar({
 interface YearRangePickerProps {
   startYear: number;
   endYear: number;
+  dataRange?: DataYearRange;
   disabled?: boolean;
   onChangeRange: (startYear: number, endYear: number) => void;
 }
@@ -44,10 +53,12 @@ interface YearRangePickerProps {
 export function YearRangePicker({
   startYear,
   endYear,
+  dataRange = DEFAULT_DATA_RANGE,
   disabled,
   onChangeRange,
 }: YearRangePickerProps) {
-  const yearsDesc = [...ALL_YEARS].reverse();
+  const years = dataRange.years;
+  const yearsDesc = [...years].reverse();
 
   return (
     <div className="range-picker" aria-label="연도 구간 선택">
@@ -61,7 +72,7 @@ export function YearRangePicker({
           onChangeRange(Math.min(nextStart, endYear), Math.max(nextStart, endYear));
         }}
       >
-        {ALL_YEARS.map((y) => (
+        {years.map((y) => (
           <option key={y} value={y}>
             {y}년
           </option>
@@ -90,30 +101,34 @@ export function YearRangePicker({
 
 interface SingleScopePickerProps {
   scope: string;
+  dataRange?: DataYearRange;
   disabled?: boolean;
   onChangeScope: (nextScope: string) => void;
 }
 
-const SCOPE_ERAS: Array<{ id: EraPresetId; label: string }> = [
-  { id: "ALL", label: "역대 전체" },
-  { id: "GOLDEN", label: "황금기 13~19" },
-  { id: "PANDEMIC", label: "팬데믹 20~22" },
-  { id: "ENDEMIC", label: "엔데믹 23~25" },
-];
+const SCOPE_ERA_IDS: EraPresetId[] = ["ALL", "GOLDEN", "PANDEMIC", "ENDEMIC"];
 
 export function SingleScopePicker({
   scope,
+  dataRange = DEFAULT_DATA_RANGE,
   disabled,
   onChangeScope,
 }: SingleScopePickerProps) {
+  const years = dataRange.years;
   const numericYear = Number(scope);
-  const isSingleYear = Number.isInteger(numericYear) && ALL_YEARS.includes(numericYear);
-  const yearsDesc = [...ALL_YEARS].reverse();
+  const isSingleYear = Number.isInteger(numericYear) && years.includes(numericYear);
+  const yearsDesc = [...years].reverse();
+  const scopeEras = buildEraPresets(dataRange.minYear, dataRange.maxYear)
+    .filter((preset) => SCOPE_ERA_IDS.includes(preset.id))
+    .map((preset) => ({
+      id: preset.id,
+      label: preset.id === "ALL" ? "역대 전체" : preset.shortLabel,
+    }));
 
   return (
     <div className="scope-picker-wrap">
       <div className="btn-group" role="group" aria-label="시대 범위 선택">
-        {SCOPE_ERAS.map((era) => (
+        {scopeEras.map((era) => (
           <button
             key={era.id}
             type="button"
@@ -130,10 +145,10 @@ export function SingleScopePicker({
         <button
           type="button"
           className="step-btn"
-          disabled={disabled || (isSingleYear && numericYear <= ALL_YEARS[0])}
+          disabled={disabled || (isSingleYear && numericYear <= years[0])}
           title="이전 연도"
           onClick={() => {
-            const target = isSingleYear ? numericYear - 1 : ALL_YEARS[ALL_YEARS.length - 1];
+            const target = isSingleYear ? numericYear - 1 : years[years.length - 1];
             onChangeScope(String(target));
           }}
         >
@@ -162,10 +177,10 @@ export function SingleScopePicker({
         <button
           type="button"
           className="step-btn"
-          disabled={disabled || (isSingleYear && numericYear >= ALL_YEARS[ALL_YEARS.length - 1])}
+          disabled={disabled || (isSingleYear && numericYear >= years[years.length - 1])}
           title="다음 연도"
           onClick={() => {
-            const target = isSingleYear ? numericYear + 1 : ALL_YEARS[ALL_YEARS.length - 1];
+            const target = isSingleYear ? numericYear + 1 : years[years.length - 1];
             onChangeScope(String(target));
           }}
         >

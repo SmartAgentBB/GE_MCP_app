@@ -1,11 +1,13 @@
 import { useState, type MutableRefObject } from "react";
 import type { ChartData, ChartOptions } from "chart.js";
 import { Chart, Doughnut } from "react-chartjs-2";
-import type {
-  DistributorSharePayload,
-  ShareGroupByOption,
-  ShareViewMode,
-  SheetExportSpec,
+import {
+  DEFAULT_DATA_RANGE,
+  type DataYearRange,
+  type DistributorSharePayload,
+  type ShareGroupByOption,
+  type ShareViewMode,
+  type SheetExportSpec,
 } from "../../types";
 import {
   formatAudience,
@@ -21,6 +23,7 @@ import { EraQuickBar, SingleScopePicker, YearRangePicker } from "./PeriodControl
 
 interface DistributorShareChartProps {
   data: DistributorSharePayload;
+  dataRange?: DataYearRange;
   loading: boolean;
   onChangeParams: (params: {
     mode: ShareViewMode;
@@ -55,12 +58,14 @@ const GROUP_LABELS: Record<ShareGroupByOption, string> = {
 
 export function DistributorShareChart({
   data,
+  dataRange = DEFAULT_DATA_RANGE,
   loading,
   onChangeParams,
   exportBuilderRef,
 }: DistributorShareChartProps) {
   const [trendMetric, setTrendMetric] = useState<"share" | "audience">("share");
   const groupLabel = GROUP_LABELS[data.groupBy];
+  const shortRange = `${String(dataRange.minYear).slice(-2)}~${String(dataRange.maxYear).slice(-2)}`;
 
   if (exportBuilderRef) {
     exportBuilderRef.current = () => buildShareSheetSpec(data, { trendMetric });
@@ -187,17 +192,18 @@ export function DistributorShareChart({
             type="button"
             disabled={loading}
             className={`seg-btn ${data.mode === "trend" ? "active" : ""}`}
-            onClick={() =>
+            onClick={() => {
+              const isSingleYearScope = data.startYear === data.endYear;
               onChangeParams({
                 mode: "trend",
                 scope: data.scope,
-                startYear: data.startYear,
-                endYear: data.endYear,
+                startYear: isSingleYearScope ? dataRange.minYear : data.startYear,
+                endYear: isSingleYearScope ? dataRange.maxYear : data.endYear,
                 groupBy: data.groupBy,
-              })
-            }
+              });
+            }}
           >
-            다년도 점유율 추이 (10~25)
+            다년도 점유율 추이 ({shortRange})
           </button>
         </div>
 
@@ -235,6 +241,7 @@ export function DistributorShareChart({
         {data.mode === "snapshot" ? (
           <SingleScopePicker
             scope={data.scope}
+            dataRange={dataRange}
             disabled={loading}
             onChangeScope={(nextScope) =>
               onChangeParams({
@@ -251,6 +258,7 @@ export function DistributorShareChart({
             <EraQuickBar
               startYear={data.startYear}
               endYear={data.endYear}
+              dataRange={dataRange}
               disabled={loading}
               onSelectRange={(s, e) =>
                 onChangeParams({
@@ -265,6 +273,7 @@ export function DistributorShareChart({
             <YearRangePicker
               startYear={data.startYear}
               endYear={data.endYear}
+              dataRange={dataRange}
               disabled={loading}
               onChangeRange={(s, e) =>
                 onChangeParams({

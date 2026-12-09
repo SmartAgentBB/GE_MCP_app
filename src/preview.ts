@@ -4,7 +4,7 @@ export function renderPreviewPageHtml(): string {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Boxoffice MCP App (2010~2025) - 로컬 프리뷰 호스트</title>
+    <title>Boxoffice MCP App - 로컬 프리뷰 호스트</title>
     <style>
       * {
         box-sizing: border-box;
@@ -184,7 +184,7 @@ export function renderPreviewPageHtml(): string {
       <section class="host-bar">
         <div class="host-top">
           <div class="host-title">
-            <h1>Gemini Enterprise 로컬 프리뷰 호스트 (2010~2025)</h1>
+            <h1>Gemini Enterprise 로컬 프리뷰 호스트</h1>
             <p>샌드박스 iframe(ui://boxoffice/dashboard)과 MCP Apps JSON-RPC 브리지를 로컬에서 시뮬레이션합니다.</p>
           </div>
           <div class="host-top-right">
@@ -197,10 +197,10 @@ export function renderPreviewPageHtml(): string {
         </div>
 
         <div class="controls-row">
-          <button type="button" class="btn" data-tool="get_yearly_overview" data-args='{"startYear":2010,"endYear":2025,"benchmarkYear":2019}'>
+          <button type="button" class="btn" data-tool="get_yearly_overview" data-args='{"benchmarkYear":2019}'>
             연간 산업 결산
           </button>
-          <button type="button" class="btn" data-tool="get_monthly_boxoffice" data-args='{"startYear":2010,"endYear":2025,"compareTarget":"2019","metric":"audience","displayMode":"heatmap"}'>
+          <button type="button" class="btn" data-tool="get_monthly_boxoffice" data-args='{"compareTarget":"2019","metric":"audience","displayMode":"heatmap"}'>
             시즌성 히트맵
           </button>
           <button type="button" class="btn" data-tool="get_top_movies" data-args='{"scope":"ALL","metric":"audience","countryFilter":"ALL"}'>
@@ -209,8 +209,8 @@ export function renderPreviewPageHtml(): string {
           <button type="button" class="btn" data-tool="get_weekly_movie_trend" data-args='{"movies":["명량","극한직업","기생충","서울의 봄","파묘"],"alignMode":"release_week"}'>
             주간·드롭률 비교
           </button>
-          <button type="button" class="btn" data-tool="get_distributor_share" data-args='{"mode":"trend","startYear":2010,"endYear":2025,"groupBy":"distributor"}'>
-            배급사 16년 추이
+          <button type="button" class="btn" data-tool="get_distributor_share" data-args='{"mode":"trend","groupBy":"distributor"}'>
+            배급사 장기 추이
           </button>
           <button type="button" class="btn" id="btn-custom-preset">
             자유 분석 (객단가)
@@ -449,8 +449,6 @@ export function renderPreviewPageHtml(): string {
             setStatus("연결됨 (실제 BigQuery)", false);
             appendLog("App → Host", "ui/notifications/initialized (연간 산업 결산 로드 시작)");
             await simulateHostToolCall("get_yearly_overview", {
-              startYear: 2010,
-              endYear: 2025,
               benchmarkYear: 2019,
             });
             return;
@@ -527,9 +525,9 @@ export function renderPreviewPageHtml(): string {
 
         document.getElementById("btn-custom-preset").addEventListener("click", () => {
           simulateHostToolCall("analyze_custom_boxoffice", {
-            title: "2010~2025 연도별 평균 티켓가(객단가) 및 관객수 추이",
-            description: "관람료 상승에 따른 객단가(빨간선)와 연간 총 관객수(막대)의 역설적 괴리를 16년간 추적합니다.",
-            sql: "SELECT CAST(EXTRACT(YEAR FROM \`날짜\`) AS STRING) AS yr, SUM(\`관객수\`) AS total_audience, ROUND(SAFE_DIVIDE(SUM(\`매출액\`), SUM(\`관객수\`))) AS avg_ticket_price FROM \`{{TABLE}}\` WHERE \`날짜\` BETWEEN DATE(2010, 1, 1) AND DATE(2025, 12, 31) GROUP BY yr ORDER BY yr ASC LIMIT 20",
+            title: "연도별 평균 티켓가(객단가) 및 관객수 추이",
+            description: "관람료 상승에 따른 객단가(빨간선)와 연간 총 관객수(막대)의 역설적 괴리를 전체 기간에 걸쳐 추적합니다.",
+            sql: "SELECT CAST(EXTRACT(YEAR FROM \`날짜\`) AS STRING) AS yr, SUM(\`관객수\`) AS total_audience, ROUND(SAFE_DIVIDE(SUM(\`매출액\`), SUM(\`관객수\`))) AS avg_ticket_price FROM \`{{TABLE}}\` WHERE \`날짜\` IS NOT NULL GROUP BY yr ORDER BY yr ASC LIMIT 50",
             chartType: "combo",
             xKey: "yr",
             series: [

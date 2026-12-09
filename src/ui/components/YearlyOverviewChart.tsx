@@ -1,7 +1,12 @@
 import { useState, type MutableRefObject } from "react";
 import type { ChartData, ChartOptions } from "chart.js";
 import { Chart } from "react-chartjs-2";
-import { ALL_YEARS, type SheetExportSpec, type YearlyOverviewPayload } from "../../types";
+import {
+  DEFAULT_DATA_RANGE,
+  type DataYearRange,
+  type SheetExportSpec,
+  type YearlyOverviewPayload,
+} from "../../types";
 import {
   formatAudience,
   formatAudienceAxis,
@@ -16,6 +21,7 @@ import { EraQuickBar, YearRangePicker } from "./PeriodControls";
 
 interface YearlyOverviewChartProps {
   data: YearlyOverviewPayload;
+  dataRange?: DataYearRange;
   loading: boolean;
   onChangeParams: (startYear: number, endYear: number, benchmarkYear: number) => void;
   onDrilldownYear: (year: number) => void;
@@ -27,6 +33,7 @@ type TierLineOverlay = "mid_count" | "top10_share";
 
 export function YearlyOverviewChart({
   data,
+  dataRange = DEFAULT_DATA_RANGE,
   loading,
   onChangeParams,
   onDrilldownYear,
@@ -321,7 +328,7 @@ export function YearlyOverviewChart({
     },
   };
 
-  const benchmarkYearsDesc = [...ALL_YEARS].reverse();
+  const benchmarkYearsDesc = [...dataRange.years].reverse();
 
   return (
     <div>
@@ -329,6 +336,7 @@ export function YearlyOverviewChart({
         <EraQuickBar
           startYear={data.startYear}
           endYear={data.endYear}
+          dataRange={dataRange}
           disabled={loading}
           onSelectRange={(s, e) => onChangeParams(s, e, data.benchmarkYear)}
         />
@@ -336,6 +344,7 @@ export function YearlyOverviewChart({
         <YearRangePicker
           startYear={data.startYear}
           endYear={data.endYear}
+          dataRange={dataRange}
           disabled={loading}
           onChangeRange={(s, e) => onChangeParams(s, e, data.benchmarkYear)}
         />

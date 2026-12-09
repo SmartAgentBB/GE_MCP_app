@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useApp, useHostStyles } from "@modelcontextprotocol/ext-apps/react";
-import type {
-  AlignModeOption,
-  BoxofficePayload,
-  CountryFilterOption,
-  ExportConfigPayload,
-  MonthlyDisplayMode,
-  MonthlyMetricOption,
-  MovieSearchCandidate,
-  MovieSearchPayload,
-  ShareGroupByOption,
-  ShareViewMode,
-  SheetExportResult,
-  SheetExportSpec,
-  TopMetricOption,
+import {
+  buildYearsArray,
+  DEFAULT_DATA_RANGE,
+  type AlignModeOption,
+  type BoxofficePayload,
+  type CountryFilterOption,
+  type DataRangePayload,
+  type DataYearRange,
+  type ExportConfigPayload,
+  type MonthlyDisplayMode,
+  type MonthlyMetricOption,
+  type MovieSearchCandidate,
+  type MovieSearchPayload,
+  type ShareGroupByOption,
+  type ShareViewMode,
+  type SheetExportResult,
+  type SheetExportSpec,
+  type TopMetricOption,
 } from "../types";
-import { CUSTOM_PRESETS, CustomChart, type CustomPreset } from "./components/CustomChart";
+import { buildCustomPresets, CustomChart, type CustomPreset } from "./components/CustomChart";
 import { DistributorShareChart } from "./components/DistributorShareChart";
 import { MonthlyChart } from "./components/MonthlyChart";
 import { TopMoviesChart } from "./components/TopMoviesChart";
@@ -34,8 +38,36 @@ function isBoxofficeViewPayload(raw: unknown): raw is BoxofficePayload {
   return Boolean(raw && typeof raw === "object" && "view" in raw);
 }
 
+function mergeRangeWithPayload(
+  prev: DataYearRange,
+  payload: BoxofficePayload
+): DataYearRange {
+  if (payload.dataRange) {
+    return payload.dataRange;
+  }
+  const observedYears: number[] = [];
+  if (payload.view === "yearly" || payload.view === "monthly") {
+    for (const r of payload.rows) {
+      if (Number.isFinite(r.year)) observedYears.push(r.year);
+    }
+  } else if (payload.view === "share") {
+    observedYears.push(payload.startYear, payload.endYear);
+  }
+  if (observedYears.length === 0) return prev;
+  const minYear = Math.min(prev.minYear, ...observedYears);
+  const maxYear = Math.max(prev.maxYear, ...observedYears);
+  if (minYear === prev.minYear && maxYear === prev.maxYear) return prev;
+  return {
+    ...prev,
+    minYear,
+    maxYear,
+    years: buildYearsArray(minYear, maxYear),
+  };
+}
+
 export default function App() {
   const [data, setData] = useState<BoxofficePayload | null>(null);
+  const [dataRange, setDataRange] = useState<DataYearRange>(DEFAULT_DATA_RANGE);
   const [loading, setLoading] = useState(false);
   const [toolError, setToolError] = useState<string | null>(null);
   const [lastMovies, setLastMovies] = useState<string[]>(DEFAULT_WEEKLY_MOVIES);
@@ -71,6 +103,7 @@ export default function App() {
         if (isBoxofficeViewPayload(result.structuredContent)) {
           const payload = result.structuredContent;
           setData(payload);
+          setDataRange((prev) => mergeRangeWithPayload(prev, payload));
           setToolError(null);
           setExportOpen(false);
           setExportError(null);
@@ -104,9 +137,25 @@ export default function App() {
     }
   }, [app]);
 
+  const refreshDataRange = useCallback(async () => {
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({ name: "get_data_range", arguments: {} });
+      if (!res.isError && res.structuredContent) {
+        const sc = res.structuredContent as Partial<DataRangePayload>;
+        if (sc.kind === "data_range" && sc.dataRange) {
+          setDataRange(sc.dataRange);
+        }
+      }
+    } catch {
+      // Ignore if host/server does not expose get_data_range
+    }
+  }, [app]);
+
   useEffect(() => {
     void refreshExportConfig();
-  }, [refreshExportConfig]);
+    void refreshDataRange();
+  }, [refreshExportConfig, refreshDataRange]);
 
   const callTool = async (name: string, args: Record<string, unknown>) => {
     if (!app) return;
@@ -123,6 +172,7 @@ export default function App() {
       if (isBoxofficeViewPayload(res.structuredContent)) {
         const payload = res.structuredContent;
         setData(payload);
+        setDataRange((prev) => mergeRangeWithPayload(prev, payload));
         setExportResult(null);
         if (payload.view === "weekly" && payload.movies.length > 0) {
           setLastMovies(payload.movies);
@@ -221,13 +271,21 @@ export default function App() {
   }
 
   const activeView = data?.view;
+  const yearCount = Math.max(1, dataRange.maxYear - dataRange.minYear + 1);
+  const shortRange = `${String(dataRange.minYear).slice(-2)}~${String(dataRange.maxYear).slice(-2)}`;
+  const customPresets = buildCustomPresets(dataRange);
 
   return (
     <div className="dashboard">
       <header className="header">
         <div className="title-block">
-          <h1>한국 박스오피스 인사이트 대시보드 (2010~2025)</h1>
-          <p>Gemini Enterprise · BigQuery 16개년 장기 트렌드 MCP App</p>
+          <h1>
+            한국 박스오피스 인사이트 대시보드 ({dataRange.minYear}~{dataRange.maxYear})
+          </h1>
+          <p>
+            Gemini Enterprise · BigQuery {yearCount}개년 장기 트렌드 MCP App
+            {dataRange.latestDate ? ` · 최신 데이터 ${dataRange.latestDate}` : ""}
+          </p>
         </div>
         <div className="header-actions">
           {loading && <span className="status-loading">BigQuery 조회 중...</span>}
@@ -378,9 +436,7 @@ export default function App() {
           className={`tab-btn ${activeView === "yearly" ? "active" : ""}`}
           onClick={() =>
             callTool("get_yearly_overview", {
-              startYear: 2010,
-              endYear: 2025,
-              benchmarkYear: 2019,
+              benchmarkYear: Math.min(Math.max(2019, dataRange.minYear), dataRange.maxYear),
             })
           }
         >
@@ -392,8 +448,6 @@ export default function App() {
           className={`tab-btn ${activeView === "monthly" ? "active" : ""}`}
           onClick={() =>
             callTool("get_monthly_boxoffice", {
-              startYear: 2023,
-              endYear: 2025,
               compareTarget: "2019",
               metric: "audience",
             })
@@ -435,7 +489,6 @@ export default function App() {
           onClick={() =>
             callTool("get_distributor_share", {
               mode: "snapshot",
-              scope: "2024",
               groupBy: "distributor",
             })
           }
@@ -446,9 +499,9 @@ export default function App() {
           type="button"
           disabled={!app || loading}
           className={`tab-btn ${activeView === "custom" ? "active" : ""}`}
-          onClick={() => callTool("analyze_custom_boxoffice", CUSTOM_PRESETS[0].args)}
+          onClick={() => callTool("analyze_custom_boxoffice", customPresets[0].args)}
         >
-          자유 분석 (10~25)
+          자유 분석 ({shortRange})
         </button>
       </nav>
 
@@ -459,7 +512,7 @@ export default function App() {
           <div className="empty-state">
             {loading
               ? "박스오피스 데이터를 불러오는 중입니다..."
-              : "상단 탭을 선택하거나 프롬프트로 2010~2025 박스오피스 데이터를 조회해 주세요."}
+              : `상단 탭을 선택하거나 프롬프트로 ${dataRange.minYear}~${dataRange.maxYear} 박스오피스 데이터를 조회해 주세요.`}
           </div>
         </div>
       ) : (
@@ -467,6 +520,7 @@ export default function App() {
           {data.view === "yearly" && (
             <YearlyOverviewChart
               data={data}
+              dataRange={dataRange}
               loading={loading}
               exportBuilderRef={exportBuilderRef}
               onChangeParams={(startYear, endYear, benchmarkYear) =>
@@ -485,6 +539,7 @@ export default function App() {
           {data.view === "monthly" && (
             <MonthlyChart
               data={data}
+              dataRange={dataRange}
               loading={loading}
               exportBuilderRef={exportBuilderRef}
               onChangeParams={(
@@ -508,6 +563,7 @@ export default function App() {
           {data.view === "top20" && (
             <TopMoviesChart
               data={data}
+              dataRange={dataRange}
               loading={loading}
               exportBuilderRef={exportBuilderRef}
               onChangeParams={(
@@ -539,6 +595,7 @@ export default function App() {
           {data.view === "share" && (
             <DistributorShareChart
               data={data}
+              dataRange={dataRange}
               loading={loading}
               exportBuilderRef={exportBuilderRef}
               onChangeParams={(params: {
@@ -554,6 +611,7 @@ export default function App() {
           {data.view === "custom" && (
             <CustomChart
               data={data}
+              dataRange={dataRange}
               loading={loading}
               exportBuilderRef={exportBuilderRef}
               onRunPreset={(args: CustomPreset["args"]) =>
